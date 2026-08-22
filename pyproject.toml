@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "m00nreport-pytest"
+version = "1.0.0"
+description = "Official pytest plugin for M00N Report, an AI-native test management platform - streams live results, retries and attachments into your test cases and releases."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "M00N Report" }]
+keywords = ["pytest", "reporting", "testing", "m00nreport", "playwright"]
+classifiers = [
+  "Framework :: Pytest",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = ["pytest>=7.0"]
+
+[project.urls]
+Homepage = "https://m00nreport.com"
+Documentation = "https://m00nreport.com/documentation/reporters/pytest"
+Repository = "https://github.com/m00nreport/pytest-reporter"
+Issues = "https://github.com/m00nreport/pytest-reporter/issues"
+
+[project.entry-points.pytest11]
+m00nreport = "m00n_reporter.plugin"
+
+[project.optional-dependencies]
+playwright = ["pytest-playwright>=0.5"]
+dev = ["pytest-rerunfailures>=12.0", "pytest-playwright>=0.5"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
