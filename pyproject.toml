@@ -10,7 +10,9 @@ readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "M00N Report" }]
-keywords = ["pytest", "reporting", "testing", "m00nreport", "playwright"]
+keywords = ["pytest", "pytest-plugin", "reporter", "test-reporting", "testing",
+            "test-automation", "test-management", "test-case-management", "TMS",
+            "qa", "m00nreport", "playwright"]
 classifiers = [
   "Framework :: Pytest",
   "Programming Language :: Python :: 3",
