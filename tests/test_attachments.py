@@ -82,3 +82,29 @@ def test_wait_all_shuts_down_executor_and_later_submits_are_a_noop(mock_ingest):
     pool.submit_path("r1", "t1", __file__)
     assert pool.wait_all(timeout=5.0) is True
     assert len(rec.requests) == before
+
+
+def test_the_limit_also_stops_uploads_already_queued(mock_ingest):
+    # The gate was only read at submit time, and a failing test submits its
+    # screenshot, video and trace at once - so by the time the first 413 came
+    # back, everything else was already sitting in the queue and went out
+    # anyway. Each one uploads megabytes the server refuses on arrival: the
+    # user waits out the whole backlog at shutdown, and the ingest service
+    # spends real CPU rejecting it.
+    base, rec = mock_ingest
+    rec.fail_first("/api/ingest/v2/attachment/upload", 999, status=413,
+                   body={"error": "limit", "code": "RUN_ATTACHMENT_LIMIT_EXCEEDED",
+                         "currentBytes": 200 * 1024 * 1024,
+                         "limitBytes": 200 * 1024 * 1024})
+    pool = _pool(base)
+
+    for i in range(40):
+        pool.submit_bytes("r1", "t1", f"shot-{i}.png", "image/png", b"x" * 1024)
+    assert pool.wait_all(timeout=30.0)
+
+    uploads = [r for r in rec.requests if r["path"].endswith("/attachment/upload")]
+    assert pool.limit_reached is True
+    assert len(uploads) < 40, "every queued upload was sent after the limit was known"
+    # Four workers, so a few are in flight when the flag flips. Anything beyond
+    # that is work the pool knew was pointless before it started it.
+    assert len(uploads) <= 12, f"{len(uploads)} uploads got through the latch"

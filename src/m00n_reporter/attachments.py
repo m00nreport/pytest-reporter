@@ -134,6 +134,18 @@ class AttachmentPool:
             self._futures.append(future)
 
     def _run_guarded(self, fn, *args):
+        # The gate is read again HERE, not only at submit time. A failing test
+        # hands over its screenshot, its video and its trace in one go, so by
+        # the time the first 413 comes back the rest are already queued - and
+        # they used to go out regardless, each uploading megabytes the server
+        # refuses on arrival. The user waits out the whole backlog at shutdown
+        # and the ingest service burns CPU rejecting it.
+        #
+        # Lockless read, same benign race as submit_bytes(): the flag only ever
+        # goes False -> True, so the worst case is one more upload than
+        # strictly necessary.
+        if self.limit_reached:
+            return
         try:
             resp = fn(*args)
         except Exception as exc:

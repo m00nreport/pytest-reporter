@@ -311,6 +311,26 @@ class M00nReporter:
             self._enabled = False
             _warn(f"{_PREFIX} failed to start run: {exc}. Reporter disabled.")
 
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node, error):
+        # The counters live in the workers, because the workers are what run the
+        # tests - the master runs no per-test hook at all. Its own counters
+        # therefore stay at zero, and the summary it prints is the only one the
+        # user sees, so it used to end every successful parallel run with
+        # "Tests: 0/0 reported" directly under pytest's own "40 passed".
+        #
+        # workeroutput is xdist's channel for exactly this, and it arrives here,
+        # before the terminal summary. A worker that died without publishing
+        # simply contributes nothing, which under-reports rather than lies.
+        if self._role != "master":
+            return
+        output = getattr(node, "workeroutput", None) or {}
+        try:
+            self._started_tests += int(output.get("m00n_started", 0) or 0)
+            self._reported_tests += int(output.get("m00n_reported", 0) or 0)
+        except (TypeError, ValueError):
+            pass
+
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_setup(self, item):
         # A wrapper so our start logic runs before the skipping plugin's
@@ -378,7 +398,8 @@ class M00nReporter:
                          for k in ("failed", "error"))
             terminalreporter.write_sep("-", "M00N Report")
             terminalreporter.write_line(f"  Run ID:    {self._run_id}")
-            terminalreporter.write_line(f"  Tests:     {reported}/{started} reported")
+            if started:
+                terminalreporter.write_line(f"  Tests:     {reported}/{started} reported")
             if failed:
                 terminalreporter.write_line(f"  Failed:    {failed}")
         except Exception as exc:
@@ -386,6 +407,15 @@ class M00nReporter:
             _warn(f"{_PREFIX} could not print the run summary: {exc}")
 
     def pytest_sessionfinish(self, session, exitstatus):
+        if self._role == "worker":
+            # Hand our slice of the count to the master, which is the only
+            # process that prints a summary. Set by xdist on the worker's config;
+            # absent under an xdist too old to support it, in which case the
+            # master falls back to omitting the count rather than printing zero.
+            output = getattr(session.config, "workeroutput", None)
+            if output is not None:
+                output["m00n_started"] = self._started_tests
+                output["m00n_reported"] = self._reported_tests
         try:
             self._finish_run(session)
         except Exception as exc:

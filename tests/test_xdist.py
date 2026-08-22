@@ -170,3 +170,45 @@ def test_flaky_reruns_distinct_testids_under_xdist(pytester, monkeypatch, mock_i
     posts = [r for r in rec.requests if r["method"] == "POST"]
     assert posts[-1]["path"] == "/api/ingest/v2/run/end"
     assert run_ends[0]["json"]["status"] == "finished"
+
+
+COUNTED_SUITE = """
+def test_a():
+    assert True
+
+def test_b():
+    assert True
+
+def test_c():
+    assert False
+
+def test_d():
+    assert True
+"""
+
+
+def test_the_master_summary_counts_what_the_workers_reported(
+    pytester, monkeypatch, mock_ingest
+):
+    # The master runs no per-test hooks - the workers do - so its own counters
+    # stayed at zero and every successful parallel run ended with
+    # "Tests: 0/0 reported" directly under pytest's own "4 passed". The one line
+    # a user reads to check the reporter worked said it had done nothing.
+    result, rec = _run_xdist(pytester, monkeypatch, mock_ingest, COUNTED_SUITE, n=2)
+    result.assert_outcomes(passed=3, failed=1)
+
+    output = "\n".join(result.outlines)
+    assert len(_by_path(rec, "/api/ingest/v2/test/complete")) == 4, output
+    assert "Tests:     4/4 reported" in output, (
+        f"the master must sum its workers' counters:\n{output}"
+    )
+    assert "0/0" not in output
+
+
+def test_only_the_master_prints_a_summary(pytester, monkeypatch, mock_ingest):
+    # The other direction. Each worker holding a slice of the count must not
+    # print its own three lines, or -n 8 ends in eight contradictory summaries.
+    result, _ = _run_xdist(pytester, monkeypatch, mock_ingest, COUNTED_SUITE, n=2)
+
+    output = "\n".join(result.outlines)
+    assert output.count("Run ID:") == 1, output

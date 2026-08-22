@@ -17,6 +17,18 @@ def set_active_collector(collector):
         _active_collector = collector
 
 
+def get_active_collector():
+    """The collector of the test running right now, or None between tests.
+
+    Anything that can outlive one test - a module-scoped `page` fixture, a
+    background thread - must ask this at the moment it records a step rather
+    than capture a collector once, or it files every later test's work under
+    the test that happened to be first.
+    """
+    with _registry_lock:
+        return _active_collector
+
+
 class step:
     """Public manual-step context manager: with step('login'): ..."""
 
@@ -96,11 +108,17 @@ class StepCollector:
         self._realtime = realtime
         self._steps = []          # step records in start order
         self._open = set()        # indices of open steps
+        self._closed = False      # finalized: its steps have been sent
         self._next_index = 0
         self._lock = threading.Lock()
 
     def start_step(self, title, category="test.step"):
         with self._lock:
+            if self._closed:
+                # The test this belonged to is over and its steps have gone to
+                # the server. Recording here would either be discarded or, with
+                # realtime on, stream a step against a finished test.
+                return None
             index = self._next_index
             self._next_index += 1
             record = {
@@ -140,6 +158,7 @@ class StepCollector:
 
     def finalize(self):
         with self._lock:
+            self._closed = True
             for record in self._steps:
                 if record["index"] in self._open:
                     record["status"] = "skipped"

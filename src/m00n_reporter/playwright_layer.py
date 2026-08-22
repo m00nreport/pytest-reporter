@@ -28,6 +28,8 @@ directly inside it (``video.webm`` / ``video-N.webm``, ``trace.zip`` /
 """
 import os
 
+from .steps import get_active_collector
+
 _PREFIX = "[m00nreport]"
 
 # Curated Page methods we wrap. Instance-level attribute assignment of bound
@@ -75,6 +77,12 @@ def _make_wrapper(original, name, collector):
     and end_step after, re-raising the original exception unchanged so control
     flow is untouched.
 
+    The collector is resolved per call, not captured: a `page` fixture may be
+    module- or session-scoped, in which case one page object is wrapped once and
+    then used by every test in the module. Binding the collector at wrap time
+    filed all of their steps under whichever test came first. ``collector`` is
+    the fallback for a page instrumented outside a running test.
+
     Micro-hardening (iron rule): start_step + title formatting run inside their
     own guard. If either raises for any reason (a hostile __repr__ on an arg, a
     broken collector, ...) the wrapper falls through to calling the ORIGINAL
@@ -82,25 +90,25 @@ def _make_wrapper(original, name, collector):
     surfacing from our instrumentation into user code."""
 
     def wrapper(*args, **kwargs):
-        started = False
         handle = None
+        target = None
         try:
-            handle = collector.start_step(_format_title(name, args), category="pw:api")
-            started = True
+            target = get_active_collector() or collector
+            handle = target.start_step(_format_title(name, args), category="pw:api")
         except Exception:
-            started = False
-        if not started:
+            handle = None
+        if handle is None:
             return original(*args, **kwargs)
         try:
             result = original(*args, **kwargs)
         except BaseException as exc:  # close the step, then propagate unchanged
             try:
-                collector.end_step(handle, error=exc)
+                target.end_step(handle, error=exc)
             except Exception:
                 pass
             raise
         try:
-            collector.end_step(handle, error=None)
+            target.end_step(handle, error=None)
         except Exception:
             pass
         return result
