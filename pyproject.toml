@@ -18,7 +18,12 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: Software Development :: Testing",
 ]
-dependencies = ["pytest>=7.0"]
+# pluggy is declared explicitly because this plugin uses @pytest.hookimpl(wrapper=True),
+# which is pluggy 1.2 API. pytest 7 allows pluggy>=0.12, so a lockfile resolving pytest 7
+# with pluggy 1.0 or 1.1 made this plugin raise AT IMPORT - killing every pytest invocation
+# in that environment, including suites that have nothing to do with reporting. Declaring the
+# floor the code actually needs turns that into a resolver message instead of a broken run.
+dependencies = ["pytest>=7.0", "pluggy>=1.2"]
 
 [project.urls]
 Homepage = "https://m00nreport.com"
