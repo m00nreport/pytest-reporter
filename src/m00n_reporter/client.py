@@ -25,9 +25,31 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+# Errors no retry can fix, read off services/ingest rather than copied from a
+# sibling reporter.
+#
+# This held four of these twelve. Each missing code cost a full retry cycle -
+# three attempts and two backoff sleeps - on every call for the rest of the
+# suite, and ATTACHMENT_TOO_LARGE and RUN_ATTACHMENT_LIMIT_EXCEEDED are the ones
+# that hurt: once a run is over its quota, EVERY remaining attachment paid that
+# cycle to be told the same thing again.
+#
+# PROJECT_NOT_FOUND is kept although the current service never sends it: an older
+# self-hosted deployment might, and a code that costs nothing to carry is cheaper
+# than the retry storm its absence would cause.
 PERMANENT_CODES = frozenset({
-    "PROJECT_NOT_FOUND", "API_KEY_REQUIRED", "INVALID_API_KEY",
+    "PROJECT_NOT_FOUND",
+    "API_KEY_REQUIRED",
+    "INVALID_API_KEY",
+    "INVALID_API_KEY_FORMAT",
+    "SUBSCRIPTION_INACTIVE",
+    "RUN_ACCESS_DENIED",
+    "RUN_NOT_FOUND",
+    "RUN_NOT_ACTIVE",
+    "ATTACHMENT_TOO_LARGE",
     "RUN_ATTACHMENT_LIMIT_EXCEEDED",
+    "PRESIGN_BINDING_UNKNOWN",
+    "UPLOAD_NOT_FOUND",
 })
 
 _PREFIX = "[m00nreport]"
@@ -52,7 +74,14 @@ class HttpClient:
     # ---------------- public API ----------------
 
     def post_json(self, path, body, timeout=60.0):
-        data = json.dumps(body).encode()
+        try:
+            data = json.dumps(body).encode()
+        except (TypeError, ValueError) as exc:
+            # User metadata can hold anything, including a circular reference or
+            # an object json does not know. Letting that raise would fail the
+            # user's run over their own object graph, which is the one thing this
+            # reporter promises not to do.
+            return {"error": "could not serialize request body: %s" % exc}
         headers = {"Content-Type": "application/json", "X-API-Key": self._api_key}
         return self._with_retries(path, timeout, backoff_cap=5.0,
                                   send=lambda conn: self._send(conn, path, data, headers))
@@ -167,6 +196,13 @@ class HttpClient:
                     parsed = json.loads(raw) if raw else {}
                 except ValueError:
                     parsed = {"error": "invalid JSON response"}
+                if not isinstance(parsed, dict):
+                    # Valid JSON, wrong shape. A bare string, number or null is
+                    # what a proxy or a health endpoint returns, and every caller
+                    # here does resp.get(...) - so returning it raw turns someone
+                    # else's odd response into an AttributeError inside the user's
+                    # test run.
+                    parsed = {"error": "unexpected response shape"}
                 if 200 <= resp.status < 300:
                     return parsed
                 code = parsed.get("code")
