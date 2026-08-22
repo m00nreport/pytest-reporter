@@ -55,6 +55,50 @@ def _info(message):
         pass
 
 
+def build_title_path(rel_file, domain):
+    r"""The segments that identify one test.
+
+    Two things here were wrong and both produced a SECOND autotest for one test,
+    which is worse than an outright failure: the dashboard groups history by this
+    path, so each spelling carries half the history and neither looks wrong from
+    the inside.
+
+    The file separator is normalised because pytest reports the platform's own -
+    "tests\unit\test_login.py" on Windows and "tests/unit/test_login.py" in CI -
+    so the same suite run in both places arrived as two different tests.
+
+    The domain is split on dots OUTSIDE brackets only. A plain split tore
+    "test_x[1.5]" into "test_x[1" and "5]", and a version string, a URL or a float
+    in a parameter id is among the most ordinary things to parametrize on.
+    """
+    segments = []
+    if rel_file:
+        segments.append(str(rel_file).replace("\\", "/"))
+    segments.extend(_split_domain(domain or ""))
+    return segments
+
+
+def _split_domain(domain):
+    """Splits on dots at bracket depth zero, so parameter ids stay whole."""
+    parts = []
+    current = []
+    depth = 0
+    for ch in domain:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth = max(0, depth - 1)
+        if ch == "." and depth == 0:
+            if current:
+                parts.append("".join(current))
+                current = []
+            continue
+        current.append(ch)
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
 def _warn(message):
     """Emit a single '[m00nreport] ...' notice without ever raising."""
     try:
@@ -221,6 +265,19 @@ class M00nReporter:
     # ---------------- lifecycle hooks (all guarded) ----------------
 
     def pytest_collection_finish(self, session):
+        # Never on a collection-only invocation. --collect-only is what an IDE runs
+        # on every save to refresh its test tree, and what a CI job runs to shard a
+        # suite, so this created a real launch - with a real run id and zero tests -
+        # every few seconds while someone was typing. They then have to find their
+        # actual runs among them.
+        #
+        # --setup-only and --setup-plan are the same shape: pytest walks fixtures
+        # and reports nothing, so a run started here is one that never ends.
+        option = getattr(session.config, "option", None)
+        if any(getattr(option, name, False)
+               for name in ("collectonly", "setuponly", "setupplan")):
+            return
+
         # run/start is deferred to here so total == the collected item count.
         # Standalone only: under xdist the master starts the run at
         # pytest_configure_node (it never reaches collection) and workers inherit
@@ -424,7 +481,7 @@ class M00nReporter:
         # pytest-rerunfailures sets execution_count (1-based) per attempt.
         retry = getattr(item, "execution_count", 1) - 1
         rel_file, _lineno, domain = item.location
-        title_path = [rel_file] + domain.split(".")
+        title_path = build_title_path(rel_file, domain)
         started_at = now_iso()
         collector = StepCollector(self._run_id, test_id, self._batcher,
                                   realtime=self._cfg.realtime)
