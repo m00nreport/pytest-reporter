@@ -5,20 +5,15 @@
 [![python](https://img.shields.io/pypi/pyversions/m00nreport-pytest.svg)](https://pypi.org/project/m00nreport-pytest/)
 [![license](https://img.shields.io/pypi/l/m00nreport-pytest.svg)](https://github.com/m00nreport/pytest-reporter/blob/main/LICENSE)
 
-Official pytest plugin for [M00N Report](https://m00nreport.com), an AI-native test management platform. Results, steps, attachments and retries land in M00N Report while the suite is still running, and each test can carry the manual test case it covers.
-
-## Features
-
-- **No wiring** - installing it is the whole setup; pytest discovers the plugin itself
-- **Steps and attachments you author** - `with step(...)` and `attach(...)`, nested steps included
-- **Links to your test cases** - one `@pytest.mark.m00n(case_id=...)` marker turns a run into coverage
-- **Playwright, instrumented automatically** - every page action becomes a step, with a screenshot on failure
-- **Parallel runs report as one** - `pytest-xdist` workers share a single run, no configuration
-- **Never fails your suite** - a reporting problem is never a test failure
+Official pytest plugin for [M00N Report](https://m00nreport.com), an AI-native test management platform. Results, steps, attachments and retries land in M00N Report while the suite is still running, and each test can carry the manual test case it covers. A reporting problem is never a test failure: every hook is guarded, and the worst case is a single `[m00nreport]` warning on stderr.
 
 ## Requirements
 
-Python 3.9 or newer, and pytest 7.0 or newer. The Playwright layer additionally needs `pytest-playwright`, and retries need `pytest-rerunfailures`; both are optional.
+Python 3.9 or newer, pytest 7.0 or newer, and pluggy 1.2 or newer.
+
+pip installs pluggy for you, so the floor is stated only because it bites when a lockfile gets it wrong: pytest 7 alone permits pluggy 0.12, and this plugin uses `@pytest.hookimpl(wrapper=True)`, which is pluggy 1.2 API and raises at import below it. A `pytest11` plugin that raises at import takes down every pytest invocation in that environment, including suites that have nothing to do with reporting.
+
+The Playwright layer additionally needs `pytest-playwright`, and retries need `pytest-rerunfailures`. Both are optional.
 
 ## Installation
 
@@ -53,17 +48,33 @@ $env:M00N_SERVER_URL = "https://m00nreport.com"
 $env:M00N_API_KEY = "m00n_..."
 ```
 
-Anything you would rather keep in the repository goes in `pytest.ini` instead, but never the key.
+Everything except the key can live in the repository instead:
 
-### 3. Run your tests, and check it worked
+```ini
+# pytest.ini
+[pytest]
+m00n_launch = Nightly regression
+m00n_tags = nightly,regression
+```
+
+The same keys work in `setup.cfg` under `[tool:pytest]` and in `pyproject.toml` under `[tool.pytest.ini_options]`.
+
+### 3. Run your tests
 
 ```bash
 pytest
 ```
 
-The plugin is silent when it works, so the terminal will look exactly as it did before. The confirmation is in the app: open the project's **Launches** list and the run is there, filling in as tests finish.
+```
+[m00nreport] Run started: 9f3c1a7e-4d21-4b8a-9e77-2c5b1d0a6f84
 
-If it is not, the plugin was inactive rather than failing. See [Troubleshooting](#troubleshooting).
+--------------------------------- M00N Report ---------------------------------
+  Run ID:    9f3c1a7e-4d21-4b8a-9e77-2c5b1d0a6f84
+  Tests:     3/3 reported
+  Failed:    1
+```
+
+The run id is printed the moment the run starts, and again in the summary at the end. Both lines carry the same id, which is the run in the project's **Launches** list, filling in as tests finish. No `[m00nreport]` line at all means the plugin never activated - see [Troubleshooting](#troubleshooting).
 
 ## Configuration
 
@@ -76,10 +87,13 @@ Every option can be set three ways. Precedence, highest wins: **CLI flag > `pyte
 | `--m00n-launch` | `m00n_launch` | `M00N_LAUNCH` | `Run <date>` | Title for this run |
 | `--m00n-tags` | `m00n_tags` | `M00N_TAGS` | `[]` | Comma-separated tags |
 | `--m00n-attributes` | `m00n_attributes` | `M00N_ATTRIBUTES` | `{}` | JSON object of custom run attributes. Malformed JSON is ignored rather than crashing the run. |
-| `--m00n-debug` | `m00n_debug` | `M00N_DEBUG` | `false` | Print a `[m00nreport]` line for every HTTP retry and any final exhaustion. Silent when off. |
+| | | `M00N_ATTRIBUTE_<NAME>` | | One attribute per variable, which is easier to set in a CI job than a JSON object quoted inside a YAML value. `M00N_ATTRIBUTE_BRANCH=main` becomes the attribute `branch`, and wins over the same key in `M00N_ATTRIBUTES`. |
+| `--m00n-debug` | `m00n_debug` | `M00N_DEBUG` | `false` | Print a `[m00nreport]` line on stdout for every HTTP retry and any final exhaustion. Silent when off. |
 | `--m00n-disable` | | | `false` | Turn the plugin off for this invocation even when a URL and key are set. CLI only, by design. |
 
 The plugin activates only once both the URL and the key resolve to a value.
+
+**A discovery pass creates no launch.** `--collect-only`, `--setup-only` and `--setup-plan` run no tests, so the plugin stays out of the way entirely. Without that rule an IDE refreshing its test tree on every save fills the Launches list with empty runs.
 
 ## Steps
 
@@ -110,7 +124,9 @@ def test_api_contract():
     attach("artifacts/screenshot.png")           # a path works too
 ```
 
-Content type is guessed from the file extension when you do not pass one. A single file above the per-file cap is skipped with a warning, and each run has an attachment budget set by your plan; neither ever fails the test.
+Bytes need a `name`; for a path it defaults to the basename. Content type is guessed from the name when you do not pass one.
+
+A file over 200MB is skipped with one warning (recount: `grep -n 'MAX_ATTACHMENT_SIZE =' src/m00n_reporter/attachments.py`). When a run reaches your plan's attachment quota the plugin warns `run attachment limit reached (N/M MB used)` and drops the rest of that run's uploads, including ones already queued. Neither ever fails the test.
 
 ## Linking Tests to Cases
 
@@ -128,17 +144,23 @@ def test_checkout_rejects_expired_card():
 
 ## Playwright Integration
 
-With `pytest-playwright` installed, the plugin instruments the `page` fixture on its own. Every page action becomes a step in the report, with its selector and timing, and a screenshot is captured and attached when a test fails. There is nothing to enable and no base class to inherit.
-
-```bash
-pip install "m00nreport-pytest[playwright]"
-```
+With `pytest-playwright` installed, the plugin instruments the `page` fixture on its own. There is nothing to enable and no base class to inherit.
 
 ```python
 def test_login(page):
     page.goto("https://example.com/login")   # each of these becomes a step
     page.fill("#email", "user@example.com")
     page.click("button[type=submit]")
+```
+
+Direct `page` calls - `goto`, `click`, `fill`, `press`, `wait_for_selector` and the rest of the Page API - become steps carrying their selector and timing, and a screenshot is captured and attached when a test fails.
+
+Locator calls do not become steps. `page.get_by_role("button").click()` goes through a `Locator`, which the plugin does not wrap; put those inside `with step(...)` if you want them in the report.
+
+Video and trace files are uploaded too, on failing tests only, and only if you asked pytest-playwright to record them - both are `off` by default:
+
+```bash
+pytest --video=retain-on-failure --tracing=retain-on-failure
 ```
 
 ## Retries
@@ -149,9 +171,19 @@ With `pytest-rerunfailures`, every attempt is reported, not only the final verdi
 pytest --reruns 2
 ```
 
+The summary counts attempts, so one test that passed on its third try reads as `Tests: 3/3 reported`.
+
+## Parallel Runs
+
+Under `pytest-xdist` the whole run is a single launch, with no configuration: the controller starts it, every worker reports its own slice into it, and the controller closes it. Only the controller prints the run id and the summary, so `-n 8` does not print eight of them.
+
+```bash
+pytest -n auto
+```
+
 ## CI Auto-Detection
 
-Running in GitHub Actions, GitLab CI, Jenkins, Bitbucket Pipelines, Azure DevOps, CircleCI or Travis CI needs no configuration: branch, commit, pipeline, build number, build URL and who triggered it are detected and attached to the run. Anything you put in `--m00n-attributes` overrides a detected value.
+Running in GitHub Actions, GitLab CI, Jenkins, Bitbucket Pipelines, Azure DevOps, CircleCI or Travis CI needs no configuration: branch, commit, pipeline, build number, build URL and who triggered it are detected and attached to the run. Anything you set through `--m00n-attributes` or `M00N_ATTRIBUTE_<NAME>` overrides a detected value.
 
 ```yaml
 # .github/workflows/tests.yml
@@ -175,18 +207,24 @@ jobs:
 
 ## What Gets Sent
 
-To your server URL over HTTPS: test node ids and file paths, step names and timings, outcomes, error messages and tracebacks, the CI attributes above, and whatever you pass to `attach()`.
+To your server URL over HTTPS: test node ids and file paths, step names and timings, outcomes, error messages and stack traces, the CI attributes above, and whatever you pass to `attach()`.
 
-Not sent: your source code, and no environment variables beyond the CI attributes listed above. The API key is never printed, including under `--m00n-debug`.
+A stack trace is pytest's own long representation of the failure - the same text pytest prints in its FAILURES section - so it carries the source lines around the failing assertion.
+
+Not sent: environment variables beyond the CI attributes above. The API key is never printed, including under `--m00n-debug`.
 
 ## Troubleshooting
 
-The plugin writes to stderr, prefixed `[m00nreport]`, and the suite stays green in every case below.
+Warnings go to stderr, prefixed `[m00nreport]`. The run id line, the summary and every `--m00n-debug` line go to stdout, so redirecting only stderr to a file captures the warnings and loses the run id. The suite stays green in every case below.
 
-| Symptom | Cause |
+| Message or symptom | Cause |
 |---|---|
 | `serverUrl and apiKey are required. Reporter disabled.` | Exactly one of the two resolved, which usually means a typo in an environment variable name. |
-| No warning and no run in the app | Neither the URL nor the key resolved, so the plugin stayed silently inactive. This is the expected state on a developer machine with nothing configured. In CI it is most often a forked pull request: GitHub does not expose secrets to them, so `secrets.M00N_API_KEY` is an empty string. |
+| `Server unavailable (<url>). Reporter disabled - tests will continue without reporting.` | Nothing answered at that URL. Check for a typo, an `/api` suffix, or a host reachable only over VPN. |
+| `Unauthorized. Reporter disabled.` | The key was rejected: unknown, revoked, or belonging to an inactive organization. The wording is the server's own, so another rejection reads differently, but `Reporter disabled.` always means a permanent error - attempted once, never retried. |
+| `HTTP 503. Reporter disabled for this run.` | The server answered its health check but could not start the run, after three attempts. Most often a deploy in progress. |
+| `Multiple service failures detected. Disabling reporter for remaining tests.` | Five consecutive service failures tripped the breaker. The run is reported up to that point and no further. |
+| No `[m00nreport]` line and no run in the app | Neither the URL nor the key resolved, so the plugin stayed silently inactive. This is the expected state on a developer machine with nothing configured. In CI it is most often a forked pull request: GitHub does not expose secrets to them, so `secrets.M00N_API_KEY` is an empty string. |
 | A run appears, but with no steps from Playwright | `pytest-playwright` is not installed, so the layer stayed off. Install the `[playwright]` extra. |
 | Retries appear as a single result | `pytest-rerunfailures` is not installed, so pytest never reran the test. |
 
@@ -194,16 +232,15 @@ The plugin writes to stderr, prefixed `[m00nreport]`, and the suite stays green 
 
 ## Known Limitations
 
-- **Nothing is printed on success.** Unlike the JavaScript reporters, the plugin prints no run id and no summary, so a working run and an inactive plugin look identical in the terminal. Check the Launches list, or run with `--m00n-debug`.
 - **Teardown-phase failures are not reported.** If the test body passes but a fixture teardown raises afterwards, the test keeps the status it already reported at call time.
 - **Runs are not linked to releases.** The plugin reports a launch; attaching launches to a release is done in the app or over [MCP](https://m00nreport.com/documentation/mcp/quick-start).
 
 ## Support
 
-- 📦 [Package on PyPI](https://pypi.org/project/m00nreport-pytest/)
-- 📖 [Documentation](https://m00nreport.com/documentation/reporters/pytest)
-- 🐛 [Report Issues](https://github.com/m00nreport/pytest-reporter/issues)
-- 💬 [Community Discord](https://discord.gg/hzZvyVWS3Q)
+- [Package on PyPI](https://pypi.org/project/m00nreport-pytest/)
+- [Documentation](https://m00nreport.com/documentation/reporters/pytest)
+- [Report Issues](https://github.com/m00nreport/pytest-reporter/issues)
+- [Community Discord](https://discord.gg/hzZvyVWS3Q)
 
 ## License
 
