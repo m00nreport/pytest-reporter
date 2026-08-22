@@ -19,6 +19,7 @@ import io
 import json
 import os
 import queue
+import re
 import ssl
 import threading
 import time
@@ -50,6 +51,30 @@ PERMANENT_CODES = frozenset({
 
 _PREFIX = "[m00nreport]"
 _CHUNK = 64 * 1024
+
+# A plain type/subtype token. Anchored with \Z rather than $, which would let a
+# trailing newline through.
+_CONTENT_TYPE_TOKEN = re.compile(r"[\w.+-]+/[\w.+-]+\Z", re.ASCII)
+
+
+def _escape_header_value(value):
+    """Make a value safe inside a quoted multipart header parameter.
+
+    An attachment name comes from the user's test, so it holds whatever a
+    filesystem allows. A quote ends the parameter early and a line break ends
+    the header itself, so everything after it is read as body. Quote and
+    backslash are escaped as RFC 6266 prescribes for a quoted-string; a line
+    break has no escaped form and becomes a space.
+    """
+    text = "" if value is None else str(value)
+    return re.sub(r'(["\\])', r"\\\1", re.sub(r"[\r\n]+", " ", text))
+
+
+def _safe_content_type(value):
+    """Only a plain type/subtype token goes into a header. Anything else - a
+    parameter, a line break, an empty value - becomes the generic type."""
+    text = ("" if value is None else str(value)).strip()
+    return text if _CONTENT_TYPE_TOKEN.match(text) else "application/octet-stream"
 
 
 class HttpClient:
@@ -155,6 +180,10 @@ class HttpClient:
                 self._queue.task_done()
 
     def _connect(self, timeout):
+        # http.client never follows a redirect, so a 3xx surfaces as an error
+        # and the X-API-Key header is never delivered to whatever host a
+        # Location names. urllib.request does follow one, and carries custom
+        # headers across hosts, so this transport stays on http.client.
         if self._secure:
             return http.client.HTTPSConnection(
                 self._host, self._port, timeout=timeout,
@@ -172,7 +201,8 @@ class HttpClient:
             pre.write(f"--{boundary}\r\nContent-Disposition: form-data; "
                       f"name=\"{name}\"\r\n\r\n{value}\r\n".encode())
         pre.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
-                  f"filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                  f"filename=\"{_escape_header_value(filename)}\"\r\n"
+                  f"Content-Type: {_safe_content_type(content_type)}\r\n\r\n"
                   .encode())
         tail = f"\r\n--{boundary}--\r\n".encode()
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}",
