@@ -43,6 +43,18 @@ _THIS = sys.modules[__name__]
 _PLUGIN_ALIASES = ("m00nreport", __name__)
 
 
+def _info(message):
+    """Normal output, on stdout.
+
+    Separate from _warn because a run summary is neither an error nor optional,
+    and some CI systems colour stderr as failure while others hide it entirely.
+    """
+    try:
+        print(message)
+    except Exception:
+        pass
+
+
 def _warn(message):
     """Emit a single '[m00nreport] ...' notice without ever raising."""
     try:
@@ -186,6 +198,11 @@ class M00nReporter:
         self._client = HttpClient(cfg.server_url, cfg.api_key, debug=cfg.debug)
         self._batcher = StepBatcher(self._client)
         self._pool = AttachmentPool(self._client)
+        # What the summary reports: attempts this process sent, not what the
+        # server holds. Those differ while uploads are still in flight, and the
+        # honest number is the one we can observe.
+        self._started_tests = 0
+        self._reported_tests = 0
         self._role = role
         self._run_id = None
         self._enabled = True
@@ -282,6 +299,35 @@ class M00nReporter:
             _warn(f"{_PREFIX} failed to record test result: {exc}")
         return result
 
+    def pytest_terminal_summary(self, terminalreporter, exitstatus, config):
+        """The end-of-run report, in pytest's own summary area.
+
+        Printed only when a run actually started, which matches the NUnit
+        reporter and is deliberate in both. An unconfigured reporter stays
+        completely silent - someone who never configured it never asked for
+        reporting, and test_disabled_without_config_no_requests pins that. A
+        configured reporter that could not start keeps its single warning, which
+        already says what a summary would repeat.
+
+        Workers say nothing: under xdist they share the master's run, and one
+        summary per worker would be n copies of the same three lines.
+        """
+        if self._run_id is None or self._role == "worker":
+            return
+        try:
+            reported = self._reported_tests
+            started = max(self._started_tests, reported)
+            failed = sum(len(terminalreporter.stats.get(k, ()))
+                         for k in ("failed", "error"))
+            terminalreporter.write_sep("-", "M00N Report")
+            terminalreporter.write_line(f"  Run ID:    {self._run_id}")
+            terminalreporter.write_line(f"  Tests:     {reported}/{started} reported")
+            if failed:
+                terminalreporter.write_line(f"  Failed:    {failed}")
+        except Exception as exc:
+            # A summary that raises would be worse than no summary.
+            _warn(f"{_PREFIX} could not print the run summary: {exc}")
+
     def pytest_sessionfinish(self, session, exitstatus):
         try:
             self._finish_run(session)
@@ -311,6 +357,13 @@ class M00nReporter:
         if run_id:
             self._run_id = run_id
             self._enabled = True
+            # Said at the moment it becomes true, not at the end. Until this
+            # existed, a healthy run and a plugin that never activated produced
+            # identical terminal output, so the only way to tell was to open the
+            # dashboard - verified on a live stack, where a 16 test run landed 16
+            # tests and 14 attachments in silence.
+            if self._role != "worker":
+                _info(f"{_PREFIX} Run started: {run_id}")
             return
         # run/start failed - disable and pick the wording from the probe state.
         self._enabled = False
@@ -387,6 +440,7 @@ class M00nReporter:
             "started_at": started_at,
             "collector": collector,
         }
+        self._started_tests += 1
         item._m00n["start_event"] = self._client.fire(V2 + "/test/start", {
             "runId": self._run_id,
             "testId": test_id,
@@ -495,6 +549,7 @@ class M00nReporter:
             "steps": steps,
             "attachments": [],
         }
+        self._reported_tests += 1
         resp = self._client.post_json(V2 + "/test/complete", payload, timeout=60.0)
         self._trip_breaker(resp)
 

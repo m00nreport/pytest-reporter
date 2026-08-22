@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "m00nreport-pytest"
-version = "1.0.0"
+version = "1.1.0"
 description = "Official pytest plugin for M00N Report, an AI-native test management platform - streams live results, retries and attachments into your test cases and releases."
 readme = "README.md"
 requires-python = ">=3.9"
