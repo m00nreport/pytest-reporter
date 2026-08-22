@@ -1,11 +1,9 @@
 """What the distribution promises, checked against what the code needs.
 
-A dependency floor is a promise, and a wrong one is not a documentation problem:
-pip resolves it, and the result is an environment where this plugin raises at
-import. A pytest plugin that raises at import kills every pytest invocation in
-that environment, including suites that have nothing to do with reporting - so
-our packaging mistake becomes their broken CI, and nothing in the traceback
-suggests they should look at us.
+A dependency floor is resolved by pip, so a wrong one produces an environment
+where this plugin raises at import - and a pytest plugin that raises at import
+takes down every pytest invocation in that environment, including suites that
+have nothing to do with reporting.
 """
 import pathlib
 import re

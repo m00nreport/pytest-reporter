@@ -1,13 +1,10 @@
 """A page that outlives the test that instrumented it.
 
-Category 7 of the family failure-mode checklist, and the worst-behaved member of
-it: this does not lose data, it invents it. A module- or session-scoped `page`
-fixture is a documented Playwright pattern (it is how you avoid paying for a
-browser context per test), and under it the wrappers were bound to whichever
-collector happened to be active when the page was first seen. Every click in
-every later test in the module was then filed under test 1 - which reads, in the
-dashboard, as test 1 having performed actions it never performed, while tests 2..n
-show no steps at all and look like they did nothing.
+A module- or session-scoped `page` fixture is a documented Playwright pattern -
+it is how you avoid paying for a browser context per test - so one page object
+serves every test in the module. Each step must be filed under the test that is
+running when it happens, not under the test that first saw the page: filing it
+under the wrong one does not lose data, it invents it.
 """
 from m00n_reporter import playwright_layer as pl
 from m00n_reporter.steps import StepCollector, set_active_collector
@@ -65,8 +62,7 @@ def test_a_shared_page_files_steps_under_the_test_that_is_running():
 
 def test_nothing_is_filed_once_the_run_moves_on():
     # Module teardown, a fixture finalizer, a background thread: page actions
-    # after the last test belong to no test. Filing them under the last one is
-    # the same invention in a smaller costume, and the collector it would reach
+    # after the last test belong to no test, and the collector they would reach
     # has already been sent.
     page = FakePage()
     last = _collector("test-1")

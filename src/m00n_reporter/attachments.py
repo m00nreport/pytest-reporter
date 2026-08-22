@@ -53,13 +53,9 @@ class AttachmentPool:
         self.limit_reached = False
 
     def submit_bytes(self, run_id, test_id, name, content_type, data):
-        # Read without self._lock: an intentional benign race. Worker
-        # threads only ever flip this False -> True (under the lock, in
-        # _check_limit), never back, so an unlocked read here sees either
-        # the old or the new value - never a torn one, since CPython's GIL
-        # makes a single bool attribute read/write atomic - and at worst one
-        # extra in-flight submission slips through before the flip is
-        # observed, which is harmless (the server rejects it the same way).
+        # Lockless read of a flag workers only ever flip False -> True (under
+        # the lock, in _check_limit). At worst one extra submission slips
+        # through before the flip is observed, and the server rejects it.
         if self.limit_reached:
             return
         if len(data) > MAX_ATTACHMENT_SIZE:
@@ -99,20 +95,17 @@ class AttachmentPool:
         with self._lock:
             pending = list(self._futures)
         if not pending:
-            # No pending work, but wait_all() is always the last thing called
-            # on a pool (pytest_sessionfinish, right before the client
-            # closes) - shut the executor down here too so a stray
-            # submission after this point is skipped rather than scheduled.
+            # wait_all() is the last call on a pool, so shut the executor down
+            # on this path too: a later submission is then skipped rather than
+            # scheduled with nobody left to wait for it.
             self._executor.shutdown(wait=False)
             return True
         done, not_done = _wait_futures(pending, timeout=timeout)
         with self._lock:
             self._futures = [f for f in self._futures if f not in done]
-        # wait_all() is only ever called once, from pytest_sessionfinish
-        # after run/end - shut the pool down now so any submission that
-        # sneaks in afterward (e.g. attach() from a fixture teardown that
-        # runs late) is a safe silent no-op via _schedule's RuntimeError
-        # guard below, instead of scheduling work nobody will wait for.
+        # Shut the pool down now, so an attach() that arrives afterward (a late
+        # fixture teardown, say) is a silent no-op via _schedule's RuntimeError
+        # guard rather than work nobody will wait for.
         self._executor.shutdown(wait=False)
         return not not_done
 
@@ -134,16 +127,9 @@ class AttachmentPool:
             self._futures.append(future)
 
     def _run_guarded(self, fn, *args):
-        # The gate is read again HERE, not only at submit time. A failing test
-        # hands over its screenshot, its video and its trace in one go, so by
-        # the time the first 413 comes back the rest are already queued - and
-        # they used to go out regardless, each uploading megabytes the server
-        # refuses on arrival. The user waits out the whole backlog at shutdown
-        # and the ingest service burns CPU rejecting it.
-        #
-        # Lockless read, same benign race as submit_bytes(): the flag only ever
-        # goes False -> True, so the worst case is one more upload than
-        # strictly necessary.
+        # Re-checked here, not only at submit time: a failing test queues
+        # several attachments at once, and the rest of the batch is still worth
+        # stopping once the limit is known. Lockless, like submit_bytes().
         if self.limit_reached:
             return
         try:
@@ -181,10 +167,9 @@ class AttachmentPool:
 
 # ---------------- active-test registry + public attach() API ----------------
 # Mirrors steps.set_active_collector(): the plugin registers the (pool, run_id,
-# test_id) triple for the currently running test attempt right where it
-# registers the step collector, and clears it right after. attach() resolves
-# against whatever is currently registered and is a safe no-op when nothing
-# is (reporter disabled, or called outside of any test).
+# test_id) triple for the running attempt beside the step collector and clears
+# it right after. attach() resolves against whatever is registered at call time,
+# and is a no-op when nothing is.
 
 _active_context = None
 _last_debug = False

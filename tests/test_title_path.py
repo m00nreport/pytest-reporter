@@ -1,8 +1,8 @@
-"""How a test's identity is built, and the three ways it came out wrong.
+"""How a test's identity is built.
 
-Category 7 of the family failure-mode checklist. A titlePath is not cosmetic: the
-dashboard groups history by it, so two spellings of one test are two tests with
-half the history each, and no way to notice from inside either.
+A titlePath is not cosmetic: the dashboard groups history by it, so two spellings
+of one test are two tests with half the history each, and neither looks wrong
+from the inside.
 """
 import pytest
 
@@ -13,9 +13,9 @@ class TestSeparators:
     """Windows produces backslashes and Linux produces slashes, for the same file."""
 
     def test_a_windows_path_is_normalised(self):
-        # The same suite run on a developer's Windows machine and in Linux CI
-        # produced two different titlePaths, so the dashboard held two autotests
-        # for one test - each with half the history, and neither obviously wrong.
+        # The same suite must identify a test the same way from a developer's
+        # Windows machine and from Linux CI, or the dashboard holds two
+        # autotests for it.
         assert build_title_path(r"tests\unit\test_login.py", "test_ok") == [
             "tests/unit/test_login.py",
             "test_ok",
@@ -54,10 +54,9 @@ class TestDomainSplitting:
         ],
     )
     def test_a_dot_inside_parameters_does_not_split(self, domain, expected):
-        # domain.split(".") tore "test_x[1.5]" into "test_x[1" and "5]", so a
-        # parameterized test with a version, a URL or a float in its id arrived as
-        # a two-level path that matched nothing and grouped with nothing. Floats
-        # and version strings are among the most ordinary things to parametrize on.
+        # A plain domain.split(".") tears "test_x[1.5]" into "test_x[1" and
+        # "5]". Floats, version strings and URLs are among the most ordinary
+        # things to parametrize on.
         assert build_title_path("t.py", domain) == ["t.py"] + expected
 
     def test_an_unclosed_bracket_does_not_lose_the_name(self):
@@ -83,10 +82,9 @@ class TestCollectionOnlyInvocations:
     """An invocation that reports nothing must not create a launch."""
 
     def test_collect_only_creates_no_run(self, pytester, mock_ingest):
-        # This is what an IDE runs on every save to refresh its test tree. It used
-        # to create a real launch with a real run id and zero tests, every few
-        # seconds while someone was typing, and they then had to find their actual
-        # runs among them.
+        # This is what an IDE runs on every save to refresh its test tree, and
+        # what a CI job runs to shard a suite. A launch per discovery pass would
+        # bury the runs someone actually cares about.
         url, recorder = mock_ingest
         pytester.makepyfile("def test_ok():\n    assert True\n")
 

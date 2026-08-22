@@ -97,12 +97,10 @@ def test_flaky():
 
 
 def test_start_before_complete_ordering_under_injected_fault(pytester, monkeypatch, mock_ingest):
-    # Regression: test/start is fired asynchronously (client.fire) while
-    # test/complete is posted synchronously right after the test body runs.
-    # An injected transient 500 forces test/start into a backoff retry; if
-    # test/complete were not held back, it could reach the mock server before
-    # the (eventually successful) test/start does, matching what the
-    # reporter-conformance fault-injection baseline caught (START_BEFORE_COMPLETE).
+    # test/start is fired asynchronously (client.fire) while test/complete is
+    # posted synchronously right after the test body runs. An injected transient
+    # 500 forces test/start into a backoff retry, so test/complete has to be
+    # held back or it reaches the server first.
     base, rec = mock_ingest
     rec.fail_first("/api/ingest/v2/test/start", 1)
     source = """
@@ -139,8 +137,8 @@ def test_server_down_never_fails_the_run(pytester, monkeypatch):
 
 def test_malformed_server_url_never_crashes_run(pytester, monkeypatch):
     # urlsplit("http://127.0.0.1:notaport").port raises ValueError deep inside
-    # HttpClient construction (called from pytest_configure). Reviewer-reproduced
-    # bug: this must degrade to a warning, never a pytest INTERNALERROR.
+    # HttpClient construction, called from pytest_configure. It must degrade to
+    # a warning, never a pytest INTERNALERROR.
     pytester.makepyfile("def test_a():\n    pass\n")
     monkeypatch.setenv("M00N_SERVER_URL", "http://127.0.0.1:notaport")
     monkeypatch.setenv("M00N_API_KEY", "m00n_test")

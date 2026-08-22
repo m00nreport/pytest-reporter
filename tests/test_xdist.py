@@ -190,10 +190,9 @@ def test_d():
 def test_the_master_summary_counts_what_the_workers_reported(
     pytester, monkeypatch, mock_ingest
 ):
-    # The master runs no per-test hooks - the workers do - so its own counters
-    # stayed at zero and every successful parallel run ended with
-    # "Tests: 0/0 reported" directly under pytest's own "4 passed". The one line
-    # a user reads to check the reporter worked said it had done nothing.
+    # The master runs no per-test hooks - the workers do - so the count it
+    # prints has to come from them. This is the one line a user reads to check
+    # the reporter worked.
     result, rec = _run_xdist(pytester, monkeypatch, mock_ingest, COUNTED_SUITE, n=2)
     result.assert_outcomes(passed=3, failed=1)
 

@@ -1,10 +1,8 @@
 """What the pytest reporter tells the person running the tests.
 
-Before this it told them nothing. A healthy run and a plugin that never activated
-produced identical terminal output, so the only way to learn whether reporting
-worked was to open the dashboard. Verified on a live local stack: a 16-test run
-landed 16 tests and 14 attachments on the server while the terminal said not one
-word about it.
+Without these lines a healthy run and a plugin that never activated produce
+identical terminal output, and the only way to learn whether reporting worked is
+to open the dashboard.
 
 The rules here match the NUnit reporter deliberately, because "the reporters
 behave the same way" is the point:

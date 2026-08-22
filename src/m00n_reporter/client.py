@@ -4,15 +4,15 @@ Parity constants come from the JS Playwright reporter (index.mjs):
 - retries: 3 attempts, backoff min(1.0 * 2**(attempt-1), 5.0)s; stream cap 10.0s
 - timeouts: JSON 60s default, multipart 90s, stream 300s
 - permanent error codes are never retried
-Deliberate improvement over JS 1.0.10: fire() runs through a worker thread
-that retries transient failures, so test/start is not lost to a single 5xx.
-fire() returns a threading.Event set once the item's retries are exhausted
-(success or not), so a caller needing ordering against a later synchronous
-call (test/complete must land after test/start for the same testId, even
-under injected retry latency) can wait on it before sending.
-When debug is true, every retry attempt and any final exhaustion inside
-_with_retries prints a plain (ANSI-free) "[m00nreport] ..." line to stdout;
-debug false stays completely silent.
+
+fire() posts on a background worker that retries transient failures, and returns
+a threading.Event set once that item is finished (success or retries exhausted).
+A caller needing ordering against a later synchronous call - test/complete must
+land after test/start for the same testId - waits on the event before sending.
+
+With debug on, every retry attempt and any final exhaustion inside _with_retries
+prints a plain (ANSI-free) "[m00nreport] ..." line to stdout; debug off stays
+completely silent.
 """
 import http.client
 import io
@@ -26,17 +26,13 @@ import uuid
 from urllib.parse import urlsplit
 
 # Errors no retry can fix, read off services/ingest rather than copied from a
-# sibling reporter.
-#
-# This held four of these twelve. Each missing code cost a full retry cycle -
-# three attempts and two backoff sleeps - on every call for the rest of the
-# suite, and ATTACHMENT_TOO_LARGE and RUN_ATTACHMENT_LIMIT_EXCEEDED are the ones
-# that hurt: once a run is over its quota, EVERY remaining attachment paid that
-# cycle to be told the same thing again.
+# sibling reporter. A code missing from this set costs a full retry cycle -
+# three attempts and two backoff sleeps - on every call that meets it, which for
+# ATTACHMENT_TOO_LARGE and RUN_ATTACHMENT_LIMIT_EXCEEDED is every remaining
+# attachment of a run that is already over its quota.
 #
 # PROJECT_NOT_FOUND is kept although the current service never sends it: an older
-# self-hosted deployment might, and a code that costs nothing to carry is cheaper
-# than the retry storm its absence would cause.
+# self-hosted deployment might, and carrying a code costs nothing.
 PERMANENT_CODES = frozenset({
     "PROJECT_NOT_FOUND",
     "API_KEY_REQUIRED",
@@ -77,10 +73,9 @@ class HttpClient:
         try:
             data = json.dumps(body).encode()
         except (TypeError, ValueError) as exc:
-            # User metadata can hold anything, including a circular reference or
-            # an object json does not know. Letting that raise would fail the
-            # user's run over their own object graph, which is the one thing this
-            # reporter promises not to do.
+            # User metadata can hold a circular reference or an object json does
+            # not know. Letting that raise would fail the user's run over their
+            # own object graph, which this reporter never does.
             return {"error": "could not serialize request body: %s" % exc}
         headers = {"Content-Type": "application/json", "X-API-Key": self._api_key}
         return self._with_retries(path, timeout, backoff_cap=5.0,
@@ -89,10 +84,10 @@ class HttpClient:
     def fire(self, path, body):
         """Queue a fire-and-forget POST on the background worker and return a
         threading.Event the caller may wait() on. The event is set once the
-        worker has finished this item (success or retries exhausted), so a
-        caller that needs to guarantee ordering relative to a later
-        synchronous call (e.g. test/start before test/complete for the same
-        testId) can wait on it instead of racing the background thread."""
+        worker has finished this item (success or retries exhausted), so a caller
+        that needs ordering relative to a later synchronous call - test/start
+        before test/complete for the same testId - can wait on it instead of
+        racing the background thread."""
         event = threading.Event()
         self._queue.put((path, body, event))
         return event
@@ -197,11 +192,9 @@ class HttpClient:
                 except ValueError:
                     parsed = {"error": "invalid JSON response"}
                 if not isinstance(parsed, dict):
-                    # Valid JSON, wrong shape. A bare string, number or null is
-                    # what a proxy or a health endpoint returns, and every caller
-                    # here does resp.get(...) - so returning it raw turns someone
-                    # else's odd response into an AttributeError inside the user's
-                    # test run.
+                    # Valid JSON, wrong shape: a proxy or a health endpoint can
+                    # answer with a bare string, number or null, and every caller
+                    # here does resp.get(...).
                     parsed = {"error": "unexpected response shape"}
                 if 200 <= resp.status < 300:
                     return parsed

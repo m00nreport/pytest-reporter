@@ -377,16 +377,14 @@ def test_e2e_page_fixture_inert_without_playwright(pytester, monkeypatch, mock_i
     assert complete["steps"] == []
 
 
-# ---------------- teardown-phase artifact pickup (Task 3 fix) ----------------
+# ---------------- teardown-phase artifact pickup ----------------
 #
-# Reproduces the real pytest-playwright ordering that made complete-time
-# find_run_artifacts() structurally return []: its ArtifactsRecorder writes
+# Reproduces the real pytest-playwright ordering: its ArtifactsRecorder writes
 # video.webm/trace.zip during the page/context fixture's OWN teardown, which
-# pytest runs strictly AFTER pytest_runtest_makereport already fired for
-# report.when == "call". This fixture's `page` finalizer writes the artifact
-# files at that exact late point in the pytest lifecycle (after the call-phase
-# report, during pytest's teardown phase) - a faithful in-process stand-in for
-# the real pytest-playwright fixture without needing a real browser.
+# pytest runs strictly AFTER pytest_runtest_makereport has fired for
+# report.when == "call". The `page` finalizer below writes the artifact files at
+# that same late point - an in-process stand-in for the real pytest-playwright
+# fixture, with no browser needed.
 
 _LATE_ARTIFACT_FIXTURE = """
 import os
@@ -425,11 +423,10 @@ def test_passes_with_late_artifacts(page):
 
 
 def test_teardown_phase_pickup_after_late_artifacts(pytester, monkeypatch, mock_ingest, tmp_path):
-    # RED before the Task 3 fix: find_run_artifacts() ran at call-time
-    # completion, before this fixture's finalizer had written video.webm/
-    # trace.zip, so only screenshot.png was ever uploaded. GREEN after: the
-    # teardown-phase makereport hook runs find_run_artifacts() + submit_path()
-    # AFTER the files exist, so all three uploads show up.
+    # The teardown-phase makereport hook runs find_run_artifacts() +
+    # submit_path() after the fixture finalizer has written video.webm and
+    # trace.zip, so all three uploads land. Scanning at call-time completion
+    # would find nothing but the screenshot.
     base, rec = mock_ingest
     pytester.makepyfile(test_late=_LATE_ARTIFACT_FIXTURE)
     for k, v in {"M00N_SERVER_URL": base, "M00N_API_KEY": "m00n_test"}.items():

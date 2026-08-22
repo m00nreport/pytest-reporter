@@ -23,20 +23,14 @@ _ATTRIBUTE_ENV_PREFIX = "M00N_ATTRIBUTE_"
 def _attributes_from_env(env):
     """Read M00N_ATTRIBUTE_<NAME> variables into individual attributes.
 
-    M00N_ATTRIBUTES already accepted the whole set as one JSON string, which is
-    awkward in a CI job: quoting a JSON object inside a YAML value is exactly the
-    kind of thing that silently ends up as a literal string, and it makes the one
-    field a job most wants to set - the branch - the hardest to set.
+    Per-name variables are the convention across the reporter family, so the same
+    M00N_ATTRIBUTE_BRANCH works whichever reporter a project runs - and one
+    variable per name is easier to set in a CI job than one JSON object quoted
+    inside a YAML value.
 
-    Per-name variables are the convention the JUnit reporter uses and the one the
-    family is standardising on, so the same M00N_ATTRIBUTE_BRANCH works whichever
-    reporter a project happens to run. Both channels stay: this overlays the JSON
-    one rather than replacing it, so an existing M00N_ATTRIBUTES keeps working and
-    the more specific setting wins.
-
-    M00N_ATTRIBUTE_TRIGGERED_BY becomes the attribute triggered_by: the variable
-    half is upper snake by convention, the attribute half is what appears on the
-    launch card.
+    This overlays the JSON M00N_ATTRIBUTES form rather than replacing it, so both
+    channels keep working and the more specific setting wins. The name is
+    lowercased: M00N_ATTRIBUTE_TRIGGERED_BY becomes the attribute triggered_by.
     """
     found = {}
     try:

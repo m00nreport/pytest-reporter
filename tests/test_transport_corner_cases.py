@@ -1,9 +1,8 @@
 """What the transport does when the server says no.
 
-Categories 2, 3 and 4 of the family failure-mode checklist. Every assertion is on
-the number of requests the mock received, because "was this retried" has no other
-honest answer: a client that swallows an error and one that retries it three
-times look identical from the outside.
+Every assertion is on the number of requests the mock received, because "was this
+retried" has no other honest answer: a client that swallows an error and one that
+retries it three times look identical from the outside.
 
 This client is stdlib-only, on http.client, and parses every response itself.
 That is a deliberate choice - no third-party dependency in someone else's test
@@ -67,8 +66,8 @@ def test_a_transient_error_that_never_clears_gives_up(client):
 
 # Every code the ingest service emits that a retry cannot fix, read off
 # services/ingest rather than copied from a sibling reporter. Enumerated rather
-# than sampled: this list held four of the eleven, and each missing one cost a
-# full retry cycle on every call for the rest of the suite.
+# than sampled: a code the client does not know costs a full retry cycle on
+# every call that meets it.
 EXPECTED_PERMANENT = [
     "API_KEY_REQUIRED",
     "INVALID_API_KEY",
@@ -119,9 +118,9 @@ def test_the_permanent_set_matches_what_the_service_sends():
 # ------------------------------------------------------ bodies that are not ours
 
 def test_a_non_json_error_body_does_not_raise(client):
-    # A proxy or CDN answering 413 or 502 sends HTML or plain text. In the JUnit
-    # reporter the equivalent threw an unchecked exception straight past the retry
-    # handler and into the user's test.
+    # A proxy or CDN answering 413 or 502 sends HTML or plain text, which must
+    # come back as a response object rather than as an exception thrown past the
+    # retry handler and into the user's test.
     http, recorder = client
     recorder.fail_first(V2 + "/test/complete", 99, status=413,
                         body="<html>Payload Too Large</html>")

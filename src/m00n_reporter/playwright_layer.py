@@ -3,7 +3,7 @@
 Fully inert unless the real ``playwright`` package is importable: this module
 imports nothing browser-related at import time (playwright and python-slugify
 are imported lazily, only when actually needed), so the reporter loads and the
-49-test core suite passes in a venv WITHOUT pytest-playwright/playwright.
+core suite passes in a venv WITHOUT pytest-playwright/playwright.
 
 Iron rule: every path here is guarded. Instrumentation, screenshot capture and
 artifact scanning failures degrade to a no-op (or an empty list) - never a
@@ -78,16 +78,14 @@ def _make_wrapper(original, name, collector):
     flow is untouched.
 
     The collector is resolved per call, not captured: a `page` fixture may be
-    module- or session-scoped, in which case one page object is wrapped once and
-    then used by every test in the module. Binding the collector at wrap time
-    filed all of their steps under whichever test came first. ``collector`` is
-    the fallback for a page instrumented outside a running test.
+    module- or session-scoped, so one wrapped page object serves many tests and
+    each step belongs to whichever test is running. ``collector`` is the fallback
+    for a page instrumented outside a running test.
 
-    Micro-hardening (iron rule): start_step + title formatting run inside their
-    own guard. If either raises for any reason (a hostile __repr__ on an arg, a
-    broken collector, ...) the wrapper falls through to calling the ORIGINAL
-    method completely untouched - no step, no interference, no exception
-    surfacing from our instrumentation into user code."""
+    Iron rule: start_step and title formatting run inside their own guard, so if
+    either raises (a hostile __repr__ on an arg, a broken collector) the wrapper
+    falls through to the ORIGINAL method untouched - no step, no interference,
+    nothing surfacing from our instrumentation into user code."""
 
     def wrapper(*args, **kwargs):
         handle = None

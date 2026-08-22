@@ -1,12 +1,14 @@
 """pytest plugin wiring. Iron rule: never fail the test run - every hook body
-is guarded. Deliberate improvements over the JS reporter 1.0.10 (aligned with
-its planned 1.0.11): health probe prefers /api/ingest/health, validates the
-JSON body, and never disables the reporter when run/start succeeded; and
-fire-and-forget calls retry transient 5xx via the client worker thread.
-test/start stays fire-and-forget (does not block the test body), but
+is guarded.
+
+The health probe prefers /api/ingest/health, validates the JSON body, and is
+advisory: it never disables the reporter when run/start itself succeeded.
+Fire-and-forget calls retry transient 5xx on the client worker thread.
+
+test/start stays fire-and-forget so it does not block the test body, but
 _complete_attempt waits on its completion event before posting test/complete
-synchronously, so the two calls cannot land at the server out of order when
-test/start's retries are still in flight."""
+synchronously, so the two cannot land at the server out of order while
+test/start's retries are in flight."""
 import http.client
 import json
 import os
@@ -32,13 +34,11 @@ _HEALTH_PATHS = ("/api/ingest/health", "/healthz")
 _PROBE_TIMEOUT = 2.0
 
 # This module is a plugin object in its own right (it carries pytest_addoption /
-# pytest_configure). It is loaded either automatically via the "m00nreport"
-# pytest11 entry point OR explicitly via `-p m00n_reporter.plugin`. When the
-# package is installed AND someone force-loads it by module path, pytest would
-# register this same module object twice under two different names and pluggy
-# raises "Plugin already registered under a different name", crashing the run.
-# _PLUGIN_ALIASES + pytest_plugin_registered below block the duplicate alias so
-# both load paths coexist - consistent with the iron rule (never crash the run).
+# pytest_configure), loaded either via the "m00nreport" pytest11 entry point or
+# explicitly via `-p m00n_reporter.plugin`. Both at once would register one
+# module object under two names, which pluggy rejects with "Plugin already
+# registered under a different name". _PLUGIN_ALIASES + pytest_plugin_registered
+# below block the losing alias so the two load paths coexist.
 _THIS = sys.modules[__name__]
 _PLUGIN_ALIASES = ("m00nreport", __name__)
 
@@ -58,18 +58,15 @@ def _info(message):
 def build_title_path(rel_file, domain):
     r"""The segments that identify one test.
 
-    Two things here were wrong and both produced a SECOND autotest for one test,
-    which is worse than an outright failure: the dashboard groups history by this
-    path, so each spelling carries half the history and neither looks wrong from
-    the inside.
+    The dashboard groups history by this path, so two spellings of one test are
+    two autotests carrying half the history each.
 
     The file separator is normalised because pytest reports the platform's own -
-    "tests\unit\test_login.py" on Windows and "tests/unit/test_login.py" in CI -
-    so the same suite run in both places arrived as two different tests.
+    "tests\unit\test_login.py" on Windows, "tests/unit/test_login.py" in CI - and
+    the same suite must identify a test the same way in both places.
 
-    The domain is split on dots OUTSIDE brackets only. A plain split tore
-    "test_x[1.5]" into "test_x[1" and "5]", and a version string, a URL or a float
-    in a parameter id is among the most ordinary things to parametrize on.
+    The domain is split on dots OUTSIDE brackets only, so a version string, a URL
+    or a float in a parameter id stays inside its own segment.
     """
     segments = []
     if rel_file:
@@ -108,9 +105,8 @@ def _warn(message):
 
 
 def pytest_plugin_registered(plugin, manager):
-    # Runs (historically) for this module's own registration. Whatever name we
-    # were registered under wins; block the other known alias so the second
-    # loader is skipped instead of raising.
+    # Whatever name this module was registered under wins; block the other known
+    # alias so the second loader is skipped instead of raising.
     if plugin is not _THIS:
         return
     try:
@@ -157,8 +153,8 @@ def _detect_xdist_role(config):
         master failed to start a run - the worker then stays inert).
       - "master": the xdist controller (--dist != "no", not a worker). It owns
         run/start and run/end; workers report the tests.
-      - "standalone": a plain, non-xdist run. Behavior is unchanged from before
-        xdist support existed.
+      - "standalone": a plain, non-xdist run, owning the whole run lifecycle by
+        itself.
     """
     if hasattr(config, "workerinput") or os.environ.get("PYTEST_XDIST_WORKER"):
         run_id = None
@@ -226,7 +222,7 @@ class M00nReporter:
 
     pytest-xdist coordination (reportportal/allure-style master/worker split):
       - "standalone" (no xdist): starts the run at collection_finish, reports
-        every test, closes the run at sessionfinish - unchanged from before.
+        every test, closes the run at sessionfinish.
       - "master" (xdist controller): starts the run ONCE at pytest_configure_node
         (the master never collects items, so `total` is omitted) and shares the
         run id with every worker via node.workerinput. It runs no per-test hooks
@@ -243,8 +239,8 @@ class M00nReporter:
         self._batcher = StepBatcher(self._client)
         self._pool = AttachmentPool(self._client)
         # What the summary reports: attempts this process sent, not what the
-        # server holds. Those differ while uploads are still in flight, and the
-        # honest number is the one we can observe.
+        # server holds. The two differ while uploads are in flight, and only the
+        # first is observable from here.
         self._started_tests = 0
         self._reported_tests = 0
         self._role = role
@@ -265,14 +261,10 @@ class M00nReporter:
     # ---------------- lifecycle hooks (all guarded) ----------------
 
     def pytest_collection_finish(self, session):
-        # Never on a collection-only invocation. --collect-only is what an IDE runs
-        # on every save to refresh its test tree, and what a CI job runs to shard a
-        # suite, so this created a real launch - with a real run id and zero tests -
-        # every few seconds while someone was typing. They then have to find their
-        # actual runs among them.
-        #
-        # --setup-only and --setup-plan are the same shape: pytest walks fixtures
-        # and reports nothing, so a run started here is one that never ends.
+        # Never on an invocation that reports nothing. --collect-only is what an
+        # IDE runs on every save and what a CI job runs to shard a suite;
+        # --setup-only and --setup-plan walk fixtures and stop. A run started on
+        # any of them is a launch with zero tests that never ends.
         option = getattr(session.config, "option", None)
         if any(getattr(option, name, False)
                for name in ("collectonly", "setuponly", "setupplan")):
@@ -313,15 +305,11 @@ class M00nReporter:
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_testnodedown(self, node, error):
-        # The counters live in the workers, because the workers are what run the
-        # tests - the master runs no per-test hook at all. Its own counters
-        # therefore stay at zero, and the summary it prints is the only one the
-        # user sees, so it used to end every successful parallel run with
-        # "Tests: 0/0 reported" directly under pytest's own "40 passed".
-        #
-        # workeroutput is xdist's channel for exactly this, and it arrives here,
-        # before the terminal summary. A worker that died without publishing
-        # simply contributes nothing, which under-reports rather than lies.
+        # The workers run the tests, so the counters live there while the master
+        # prints the only summary the user sees. workeroutput is xdist's channel
+        # for exactly this and arrives here, before the terminal summary. A
+        # worker that died without publishing contributes nothing, which
+        # under-reports rather than lies.
         if self._role != "master":
             return
         output = getattr(node, "workeroutput", None) or {}
@@ -356,16 +344,12 @@ class M00nReporter:
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_makereport(self, item, call):
-        # Modern wrapper form: `result` is the real TestReport (or the yield
-        # raises directly if a wrapped hookimpl raised - that exception is a
-        # foreign failure and must propagate untouched). Only our own guarded
-        # calls below run: _complete_attempt() for setup/call reports (test
-        # status + steps + failure screenshot, all decided while the page is
-        # still live), _collect_teardown_artifacts() for the teardown report
-        # (video/trace - pytest-playwright's own ArtifactsRecorder writes
-        # those files during the page/context fixture TEARDOWN, i.e. AFTER
-        # the call-phase report already fired, so they cannot be picked up
-        # any earlier than this hook).
+        # `result` is the real TestReport, or the yield raises directly if a
+        # wrapped hookimpl raised - a foreign failure, which propagates
+        # untouched. Setup and call reports go to _complete_attempt (status,
+        # steps and the failure screenshot, all decided while the page is still
+        # live); the teardown report goes to _collect_teardown_artifacts, the
+        # earliest point at which pytest-playwright has written video/trace.
         result = yield
         try:
             if result.when == "teardown":
@@ -379,12 +363,11 @@ class M00nReporter:
     def pytest_terminal_summary(self, terminalreporter, exitstatus, config):
         """The end-of-run report, in pytest's own summary area.
 
-        Printed only when a run actually started, which matches the NUnit
-        reporter and is deliberate in both. An unconfigured reporter stays
-        completely silent - someone who never configured it never asked for
-        reporting, and test_disabled_without_config_no_requests pins that. A
-        configured reporter that could not start keeps its single warning, which
-        already says what a summary would repeat.
+        Printed only when a run actually started, matching the NUnit reporter.
+        An unconfigured reporter stays completely silent, since someone who
+        never configured it never asked for reporting; a configured reporter
+        that could not start keeps its single warning, which already says what a
+        summary would repeat.
 
         Workers say nothing: under xdist they share the master's run, and one
         summary per worker would be n copies of the same three lines.
@@ -424,9 +407,8 @@ class M00nReporter:
     # ---------------- run/start + health probe ----------------
 
     def _start_run(self, total=None):
-        # IMPROVEMENT over JS 1.0.10: the probe is advisory only. A failed probe
-        # never disables the reporter when run/start itself succeeds; it only
-        # selects the warning wording when run/start fails.
+        # The probe is advisory: it never disables the reporter when run/start
+        # itself succeeds, and only selects the warning wording when it fails.
         self._probe_ok = self._health_probe()
         attributes = {**detect_ci_attributes(os.environ), **self._cfg.attributes}
         body = {
@@ -444,11 +426,9 @@ class M00nReporter:
         if run_id:
             self._run_id = run_id
             self._enabled = True
-            # Said at the moment it becomes true, not at the end. Until this
-            # existed, a healthy run and a plugin that never activated produced
-            # identical terminal output, so the only way to tell was to open the
-            # dashboard - verified on a live stack, where a 16 test run landed 16
-            # tests and 14 attachments in silence.
+            # Announced the moment it becomes true, not at the end: without this
+            # line a healthy run and a plugin that never activated look
+            # identical in the terminal.
             if self._role != "worker":
                 _info(f"{_PREFIX} Run started: {run_id}")
             return
@@ -581,25 +561,20 @@ class M00nReporter:
         if state is None:
             return
         # The attempt is done on the call report, or on a setup report that
-        # skipped/failed (the test never reached its body). This method is
-        # never invoked for report.when == "teardown" (routed separately to
-        # _collect_teardown_artifacts by pytest_runtest_makereport above), so
-        # fixture finalizer errors (teardown-phase failures, e.g. a broken
-        # fixture cleanup) still leave the test's already-reported status
-        # unchanged - they are not surfaced to M00N Report. Known v1
-        # limitation, unrelated to teardown-phase artifact pickup.
+        # skipped or failed (the test never reached its body). Teardown reports
+        # are routed to _collect_teardown_artifacts instead, so a failure in a
+        # fixture finalizer leaves the test's already-reported status unchanged.
+        # Known v1 limitation.
         finishes = report.when == "call" or (
             report.when == "setup" and (report.skipped or report.failed))
         if not finishes:
             return
 
-        # test/start was fired asynchronously (client.fire) so it does not
-        # block the test body; wait here for that background attempt to
-        # finish (success or retries exhausted) before posting test/complete
-        # synchronously, so the two calls cannot race out of order at the
-        # server under injected retry latency. Bounded: never blocks the run
-        # indefinitely (iron rule) - if the wait times out we still report,
-        # matching the client's own worst-case retry budget with headroom.
+        # test/start is fired asynchronously so it does not block the test body.
+        # Wait for it here before posting test/complete synchronously, or the
+        # two can reach the server out of order while its retries are in flight.
+        # Bounded, and reporting continues on timeout: the run is never blocked
+        # indefinitely.
         start_event = state.get("start_event")
         if start_event is not None:
             start_event.wait(timeout=30.0)
@@ -661,25 +636,20 @@ class M00nReporter:
 
     def _collect_teardown_artifacts(self, item):
         # pytest-playwright's ArtifactsRecorder writes video.webm/trace.zip
-        # during the page/context fixture TEARDOWN (did_finish_test etc.),
-        # which runs strictly after the call-phase report already fired (and
-        # after _complete_attempt/_capture_failure_screenshot above). So
-        # find_run_artifacts() is only meaningful here, in the teardown-phase
-        # report - calling it any earlier structurally returns [] because the
-        # files do not exist on disk yet. Uploads attach by testId, so posting
-        # them after test/complete already went out is valid (the server
-        # correlates by testId, not by request ordering).
+        # during the page/context fixture TEARDOWN, which runs strictly after
+        # the call-phase report. find_run_artifacts() is therefore only
+        # meaningful here: called any earlier it returns [], because the files
+        # are not on disk yet. Uploads attach by testId, so sending them after
+        # test/complete is valid - the server correlates by id, not by ordering.
         if self._role == "master" or not self._enabled or self._run_id is None:
             return
         state = getattr(item, "_m00n", None)
         if state is None:
             return
         try:
-            # Guard: only ever process a given attempt's artifacts once, and
-            # drop the attempt's state (page reference, collector, ...)
-            # afterward so nothing lingers once this attempt is fully done -
-            # each rerun attempt gets its own fresh state from _start_attempt,
-            # this just prevents any stray double-processing of THIS one.
+            # Process a given attempt's artifacts once, then drop its state
+            # (page reference, collector) so nothing lingers. Each rerun attempt
+            # gets fresh state from _start_attempt.
             if state.get("artifacts_collected"):
                 return
             state["artifacts_collected"] = True
@@ -723,11 +693,10 @@ class M00nReporter:
         text = report.longreprtext or ""
         if not text.strip():
             return None
-        # message = the short crash line. NOTE: the interface prose says "first
-        # line of longreprtext", but that first line is the source context (e.g.
-        # "def test_fails():"), which does not carry the failure message. The
-        # pinning test requires the message text itself, so we take the crash
-        # summary (reprcrash) and fall back to the first non-empty line.
+        # The first line of longreprtext is the source context ("def
+        # test_fails():"), not the failure message, so the message comes from
+        # the crash summary (reprcrash) with the first non-empty line as
+        # fallback.
         message = None
         reprcrash = getattr(getattr(report, "longrepr", None), "reprcrash", None)
         crash_msg = getattr(reprcrash, "message", None)

@@ -44,12 +44,10 @@ def test_run_limit_stops_further_uploads(mock_ingest, capsys):
     pool = _pool(base)
     pool.submit_bytes("r1", "t1", "a.txt", "text/plain", b"a")
     pool.wait_all(timeout=10.0)
-    # limit_reached flips from the live response itself (no manual poking) -
-    # closes the old "real limit-code detection untested" backlog item.
+    # The flag flips from the live response itself, not from poking the pool.
     assert pool.limit_reached is True
     err = capsys.readouterr().err
-    # currentBytes 0 must render as "0", not "?" (regression pin for the
-    # `is not None` fix - `if used` would treat 0 as falsy).
+    # currentBytes 0 is falsy but valid, so it must render as "0", not "?".
     assert "(0/200 MB used)" in err
     before = len(rec.requests)
     pool.submit_bytes("r1", "t1", "b.txt", "text/plain", b"b")
@@ -60,8 +58,8 @@ def test_run_limit_stops_further_uploads(mock_ingest, capsys):
 def test_limit_log_renders_zero_bytes_as_0_not_question_mark(mock_ingest, capsys):
     base, rec = mock_ingest
     pool = _pool(base)
-    # Direct unit pin on the rendering fix itself (currentBytes 0 is a real,
-    # falsy-but-valid value - `is not None` must be used, not truthiness).
+    # A run sitting exactly at its limit reports currentBytes 0, which is falsy
+    # and still a real number.
     pool._check_limit({"code": "RUN_ATTACHMENT_LIMIT_EXCEEDED",
                        "currentBytes": 0, "limitBytes": 200 * 1024 * 1024})
     assert pool.limit_reached is True
@@ -85,12 +83,9 @@ def test_wait_all_shuts_down_executor_and_later_submits_are_a_noop(mock_ingest):
 
 
 def test_the_limit_also_stops_uploads_already_queued(mock_ingest):
-    # The gate was only read at submit time, and a failing test submits its
-    # screenshot, video and trace at once - so by the time the first 413 came
-    # back, everything else was already sitting in the queue and went out
-    # anyway. Each one uploads megabytes the server refuses on arrival: the
-    # user waits out the whole backlog at shutdown, and the ingest service
-    # spends real CPU rejecting it.
+    # A failing test queues its screenshot, video and trace at once. Once the
+    # limit is known, the rest of that queue must stop rather than upload
+    # megabytes the server refuses on arrival.
     base, rec = mock_ingest
     rec.fail_first("/api/ingest/v2/attachment/upload", 999, status=413,
                    body={"error": "limit", "code": "RUN_ATTACHMENT_LIMIT_EXCEEDED",
