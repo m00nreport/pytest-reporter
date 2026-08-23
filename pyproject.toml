@@ -36,7 +36,10 @@ m00nreport = "m00n_reporter.plugin"
 
 [project.optional-dependencies]
 playwright = ["pytest-playwright>=0.5"]
-dev = ["pytest-rerunfailures>=12.0", "pytest-playwright>=0.5"]
+# pytest-xdist is a TEST dependency, not an optional feature: tests/test_xdist.py
+# drives real -n 2 runs to pin the master/worker contract, and without the plugin
+# they fail on an unrecognised -n rather than being skipped.
+dev = ["pytest-rerunfailures>=12.0", "pytest-playwright>=0.5", "pytest-xdist>=3.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
