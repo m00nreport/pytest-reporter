@@ -9,7 +9,7 @@ Official pytest plugin for [M00N Report](https://m00nreport.com), an AI-native t
 
 ## Requirements
 
-Python 3.9 or newer, pytest 7.0 or newer, and pluggy 1.2 or newer.
+Python 3.10 or newer, pytest 7.0 or newer, and pluggy 1.2 or newer.
 
 pip installs pluggy for you, so the floor is stated only because it bites when a lockfile gets it wrong: pytest 7 alone permits pluggy 0.12, and this plugin uses `@pytest.hookimpl(wrapper=True)`, which is pluggy 1.2 API and raises at import below it. A `pytest11` plugin that raises at import takes down every pytest invocation in that environment, including suites that have nothing to do with reporting.
 
@@ -140,7 +140,7 @@ def test_checkout_rejects_expired_card():
     ...
 ```
 
-`case_id` is the case's internal id, not the `TC-42` number shown in the UI. Open the case in M00N Report and take the id from the address bar. Tags here are per test, on top of the run-level `--m00n-tags`.
+`case_id` is the case's internal id, not the `TC-42` number shown in the UI. It is the number in the link that **Copy a link to share** gives for the case (`/share/case/1017`). Tags here are per test, on top of the run-level `--m00n-tags`.
 
 ## Playwright Integration
 
