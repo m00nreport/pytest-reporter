@@ -1,3 +1,5 @@
+import pytest
+
 from m00n_reporter.ci import detect_ci_attributes
 
 
@@ -24,6 +26,29 @@ def test_github_ref_fallback_strips_refs_heads():
     attrs = detect_ci_attributes({"GITHUB_ACTIONS": "true",
                                   "GITHUB_REF": "refs/heads/feature/x"})
     assert attrs["branch"] == "feature/x"
+
+
+@pytest.mark.parametrize("env", [
+    {"GITHUB_ACTIONS": "true", "GITHUB_REF_NAME": "12/merge", "GITHUB_REF": "refs/pull/12/merge",
+     "GITHUB_HEAD_REF": "feature/x"},
+    {"TF_BUILD": "True", "BUILD_SOURCEBRANCH": "refs/pull/12/merge",
+     "SYSTEM_PULLREQUEST_SOURCEBRANCH": "refs/heads/feature/x"},
+    {"JENKINS_URL": "http://ci", "BRANCH_NAME": "PR-12", "CHANGE_BRANCH": "feature/x"},
+    {"TRAVIS": "true", "TRAVIS_BRANCH": "main", "TRAVIS_PULL_REQUEST_BRANCH": "feature/x"},
+], ids=["github", "azure", "jenkins", "travis"])
+def test_a_pull_request_is_filed_under_its_own_branch(env):
+    assert detect_ci_attributes(env)["branch"] == "feature/x"
+
+
+@pytest.mark.parametrize("env", [
+    {"GITHUB_ACTIONS": "true", "GITHUB_REF_NAME": "main", "GITHUB_HEAD_REF": ""},
+    {"TF_BUILD": "True", "BUILD_SOURCEBRANCH": "refs/heads/main"},
+    {"JENKINS_URL": "http://ci", "BRANCH_NAME": "main"},
+    {"JENKINS_URL": "http://ci", "GIT_BRANCH": "main"},
+    {"TRAVIS": "true", "TRAVIS_BRANCH": "main", "TRAVIS_PULL_REQUEST_BRANCH": ""},
+], ids=["github", "azure", "jenkins", "jenkins-plain", "travis"])
+def test_a_push_keeps_its_branch(env):
+    assert detect_ci_attributes(env)["branch"] == "main"
 
 
 def test_first_match_wins_github_over_gitlab():
