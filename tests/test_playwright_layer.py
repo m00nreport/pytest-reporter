@@ -334,8 +334,10 @@ def _run_e2e(pytester, monkeypatch, mock_ingest, extra_conftest=None):
 
 
 def _complete_for(rec, name):
+    # pytest-playwright 0.10 adds the browser to the name: test_uses_page[chromium].
     for r in rec.requests:
-        if r["path"] == "/api/ingest/v2/test/complete" and r["json"]["titlePath"][-1] == name:
+        if r["path"] == "/api/ingest/v2/test/complete" \
+                and r["json"]["titlePath"][-1].partition("[")[0] == name:
             return r["json"]
     raise AssertionError(f"no test/complete for {name}")
 
