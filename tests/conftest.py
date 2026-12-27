@@ -43,6 +43,8 @@ def _make_handler(recorder):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length) if length else b""
+            if len(raw) < length:
+                return  # the sender died half way, as a killed xdist worker does
             entry = {
                 "method": "POST",
                 "path": self.path,
