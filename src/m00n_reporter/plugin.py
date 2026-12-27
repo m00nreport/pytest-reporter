@@ -324,8 +324,8 @@ class M00nReporter:
         self._open_attempt = None  # started here and not completed yet
         self._unnamed_subtest = None  # (attempt, failed subtest) waiting for a name
         self._collection_errors = {}  # node id -> error, for a run not started yet
-        self._collection_pool = None  # sends them, several at a time
-        self._collection_sent = []
+        self._background_pool = None  # sends results, several at a time
+        self._background_sent = []
         if role == "worker":
             # The master seeded (or failed to seed) our run id via workerinput.
             # Either way a worker never starts its own run - the master owns
@@ -399,6 +399,8 @@ class M00nReporter:
             output = getattr(node, "workeroutput", None)
             if not output:
                 journal = self._journal_of(node)
+                for body in journal.unsent():
+                    self._in_background(self._deliver, V2 + "/test/complete", body)
                 output = journal.read()
                 if output:
                     # Here and not in handlecrashitem: xdist may give the test
@@ -785,15 +787,36 @@ class M00nReporter:
         start_event = state.get("start_event")
         if start_event is not None:
             start_event.wait(timeout=30.0)
+        path, body = V2 + "/test/complete", self._result(state, status, duration, error, steps)
         if not state["completed"]:
             self._reported_tests += 1
         state["completed"] = True
         state["sent"] = (status, duration, error, steps, len(state["failed_subtests"]))
         self._open_attempt = None
-        resp = self._client.post_json(
-            V2 + "/test/complete",
-            self._result(state, status, duration, error, steps), timeout=60.0)
-        self._trip_breaker(resp)
+        earlier = state.get("in_background")
+        if earlier is None or earlier.done():
+            resp = self._client.post_json(path, body, timeout=60.0, patient=False)
+            if not resp.get("paused"):
+                self._trip_breaker(resp)
+                return
+        # The server takes nothing for now. The test does not wait for it: its
+        # own time limit, pytest-timeout's for one, would count the wait.
+        self._journal.keep_unsent(body)
+        state["in_background"] = self._in_background(self._deliver, path, body, earlier)
+
+    def _in_background(self, send, *args):
+        if self._background_pool is None:
+            self._background_pool = ThreadPoolExecutor(8, thread_name_prefix="m00nreport-send")
+        future = self._background_pool.submit(send, *args)
+        self._background_sent.append(future)
+        return future
+
+    def _deliver(self, path, body, after=None):
+        if after is not None:
+            wait([after])  # the server keeps the last result it gets for a test
+        if self._enabled:
+            self._trip_breaker(self._client.post_json(path, body, timeout=60.0))
+            self._journal.forget_unsent(body["testId"])
 
     def _correct_after_teardown(self, state, report):
         # The result went out with the body, while the page was still open. The
@@ -823,15 +846,11 @@ class M00nReporter:
         result = self._result({"start": start, "annotations": {}, "failed_subtests": []},
                               "failed", 0, self._collection_errors[nodeid], [])
         # One broken import can stop hundreds of files.
-        if self._collection_pool is None:
-            self._collection_pool = ThreadPoolExecutor(8, thread_name_prefix="m00nreport-collect")
-        self._collection_sent.append(
-            self._collection_pool.submit(self._send_collection_error, start, result))
+        self._in_background(self._send_collection_error, start, result)
 
     def _send_collection_error(self, start, result):
-        for path, body in (("/test/start", start), ("/test/complete", result)):
-            if self._enabled:
-                self._trip_breaker(self._client.post_json(V2 + path, body, timeout=60.0))
+        self._deliver(V2 + "/test/start", start)
+        self._deliver(V2 + "/test/complete", result)
 
     @staticmethod
     def _result(attempt, status, duration, error, steps):
@@ -883,8 +902,8 @@ class M00nReporter:
             self._reported_tests += 1
         # Not _error(): on the master a report prints the worker's name first.
         reason = strip_ansi(str(report.longrepr))
-        # Fired, not posted: xdist hands out tests from this same thread.
-        self._client.fire(V2 + "/test/complete", self._result(
+        # Not from here: xdist hands out tests from this same thread.
+        self._in_background(self._deliver, V2 + "/test/complete", self._result(
             attempt, "failed", ms_since(attempt["start"]["startedAt"]),
             {"message": reason, "stack": reason, "name": "Error"}, []))
 
@@ -997,6 +1016,17 @@ class M00nReporter:
 
     # ---------------- run/end ----------------
 
+    def _finish_background(self):
+        if self._background_pool is None:
+            return
+        if self._client.pause.active():
+            _info(f"{_PREFIX} The server takes no more requests this minute. "
+                  "Waiting to send the rest of the results.")
+        lost = self._client.pause.wait_futures(self._background_sent, 60.0)
+        self._background_pool.shutdown(wait=False, cancel_futures=True)
+        if lost and self._enabled:
+            _warn(f"{_PREFIX} The server was too slow to take {len(lost)} result(s).")
+
     def _finish_run(self, session, crashed=False):
         # client.close() must always run so the worker thread gets its
         # sentinel, even if flush/post_json/wait_all above raises. Attachment
@@ -1007,9 +1037,7 @@ class M00nReporter:
                 self._batcher.flush()
             except Exception:
                 pass
-            if self._collection_pool is not None:
-                wait(self._collection_sent, timeout=60.0)
-                self._collection_pool.shutdown(wait=False, cancel_futures=True)
+            self._finish_background()
             self._client.flush_fires(timeout=10.0)
             # Workers drain their own test/complete + steps + attachments here
             # but never send run/end: the master owns the run lifecycle and

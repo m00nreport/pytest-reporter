@@ -15,7 +15,6 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import wait as _wait_futures
 
 V2 = "/api/ingest/v2"
 _PREFIX = "[m00nreport]"
@@ -100,9 +99,9 @@ class AttachmentPool:
             # scheduled with nobody left to wait for it.
             self._executor.shutdown(wait=False)
             return True
-        done, not_done = _wait_futures(pending, timeout=timeout)
+        not_done = self._client.pause.wait_futures(pending, timeout)
         with self._lock:
-            self._futures = [f for f in self._futures if f not in done]
+            self._futures = [f for f in self._futures if f in not_done]
         # Shut the pool down now, so an attach() that arrives afterward (a late
         # fixture teardown, say) is a silent no-op via _schedule's RuntimeError
         # guard rather than work nobody will wait for.

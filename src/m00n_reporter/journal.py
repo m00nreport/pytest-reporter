@@ -1,5 +1,5 @@
-"""Each xdist worker notes the attempt it is on, so that the master can still
-report it when the worker dies."""
+"""Each xdist worker notes the attempt it is on and the results it could not send
+yet, so that the master can still report them when the worker dies."""
 import hashlib
 import json
 import os
@@ -24,6 +24,7 @@ class Journal:
 
     def __init__(self, folder=None, worker_id=None):
         self._folder = folder
+        self._worker_id = worker_id
         self._path = os.path.join(folder, f"{worker_id}.json") if folder else None
 
     def write(self, note):
@@ -33,6 +34,29 @@ class Journal:
         """The last note, or {} when there is none."""
         note = _load(self._path)
         return note if isinstance(note, dict) else {}
+
+    def keep_unsent(self, body):
+        _save(self._unsent_path(body["testId"]), body)
+
+    def forget_unsent(self, test_id):
+        try:
+            os.remove(self._unsent_path(test_id) or "")
+        except OSError:
+            pass
+
+    def unsent(self):
+        prefix = f"unsent-{self._worker_id}-"
+        try:
+            names = [n for n in os.listdir(self._folder or "") if n.startswith(prefix)]
+        except OSError:
+            return []
+        bodies = [_load(os.path.join(self._folder, name)) for name in names]
+        return [body for body in bodies if isinstance(body, dict)]
+
+    def _unsent_path(self, test_id):
+        if not self._folder:
+            return None
+        return os.path.join(self._folder, f"unsent-{self._worker_id}-{test_id}.json")
 
     def mark_crashed(self, nodeid, next_retry):
         """Shared by all workers: any of them may be given the test again."""

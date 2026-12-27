@@ -2,6 +2,7 @@
 pytest_plugins = ["pytester"]
 
 import json
+import math
 import re
 import threading
 import time
@@ -17,16 +18,37 @@ class Recorder:
         self._fail = {}  # path -> [remaining, status]
         self.issued_run_ids = []
         self.delay = lambda entry: 0  # seconds to hold the answer back
+        self._limit = None  # [requests a window takes, its seconds, taken, its end]
+        self._lock = threading.Lock()
 
-    def fail_first(self, path, n, status=500, body=None):
-        self._fail[path] = [n, status, body]
+    def limit_to(self, requests, seconds):
+        """Take so many requests in every window and refuse the rest the way ingest does."""
+        self._limit = [requests, seconds, 0, 0.0]
+
+    def pause_left(self):
+        """The seconds a refused request is told to wait, or None when it is taken."""
+        with self._lock:
+            if self._limit is None:
+                return None
+            requests, seconds, taken, end = self._limit
+            now = time.monotonic()
+            if now >= end:
+                taken, end = 0, now + seconds
+            self._limit = [requests, seconds, taken + 1, end]
+            return None if taken < requests else math.ceil(end - now)
+
+    def taken(self, path):
+        return [r for r in self.requests if r["path"].endswith(path) and not r["refused"]]
+
+    def fail_first(self, path, n, status=500, body=None, retry_after=None):
+        self._fail[path] = [n, status, body, retry_after]
 
     def should_fail(self, path):
         entry = self._fail.get(path)
         if entry and entry[0] > 0:
             entry[0] -= 1
-            return entry[1], entry[2]
-        return None, None
+            return entry[1:]
+        return None, None, None
 
 
 def _make_handler(recorder):
@@ -53,6 +75,7 @@ def _make_handler(recorder):
                 "fields": None,
                 "files": [],
                 "at": time.monotonic(),
+                "refused": False,
             }
             ctype = self.headers.get("Content-Type", "")
             if ctype.startswith("application/json"):
@@ -62,9 +85,16 @@ def _make_handler(recorder):
             recorder.requests.append(entry)
             time.sleep(recorder.delay(entry))
 
-            status, body = recorder.should_fail(self.path)
+            pause = recorder.pause_left()
+            if pause is not None:
+                entry["refused"] = True
+                self._respond(500, {"error": "Too Many Requests"}, pause)
+                return
+            status, body, retry_after = recorder.should_fail(self.path)
             if status:
-                self._respond(status, body if body is not None else {"error": "injected failure"})
+                entry["refused"] = True
+                self._respond(status, body if body is not None else {"error": "injected failure"},
+                              retry_after)
                 return
             self._respond(200, self._reply(entry))
 
@@ -86,11 +116,13 @@ def _make_handler(recorder):
                 ]}
             return {"ok": True}
 
-        def _respond(self, status, payload):
+        def _respond(self, status, payload, retry_after=None):
             data = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             self.end_headers()
             self.wfile.write(data)
 
