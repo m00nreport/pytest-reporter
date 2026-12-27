@@ -177,6 +177,15 @@ The summary counts attempts, so one test that passed on its third try reads as `
 
 A test with subtests (the `subtests` fixture of pytest 9 or of `pytest-subtests`, or `unittest`'s `subTest`) is one result. When any subtest fails, the test is failed, and its error lists every failed subtest.
 
+## Failures Outside a Test
+
+The launch follows pytest's exit code, also when no test body failed:
+
+- A test whose fixture teardown fails is failed, with the error of the teardown.
+- A file that does not load is one failed result, `Collection failed`, under the name of that file.
+- A run stopped by Ctrl-C or `pytest.exit()` is shown as interrupted.
+- An exit code set by another plugin, such as a coverage threshold, fails the launch.
+
 ## Parallel Runs
 
 Under `pytest-xdist` the whole run is a single launch, with no configuration: the controller starts it, every worker reports its own slice into it, and the controller closes it. Only the controller prints the run id and the summary, so `-n 8` does not print eight of them.
@@ -238,7 +247,6 @@ Warnings go to stderr, prefixed `[m00nreport]`. The run id line, the summary and
 
 ## Known Limitations
 
-- **Teardown-phase failures are not reported.** If the test body passes but a fixture teardown raises afterwards, the test keeps the status it already reported at call time.
 - **Runs are not linked to releases.** The plugin reports a launch; attaching launches to a release is done in the app or over [MCP](https://m00nreport.com/documentation/mcp/quick-start).
 
 ## Support

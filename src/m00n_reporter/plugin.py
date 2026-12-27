@@ -186,6 +186,27 @@ def _merge_subtest_errors(failed_subtests, own_error):
     }
 
 
+def _collection_error(report):
+    """The exception as the message. The first line of pytest's own text only
+    names the file, with a path that differs between machines."""
+    text = strip_ansi(report.longreprtext or "")
+    lines = [line for line in text.splitlines() if line.strip()]
+    raised = [line[1:].strip() for line in lines if line.startswith("E ")]
+    message = (raised or lines[:1] or ["Collection failed"])[-1]
+    return {"message": message, "stack": text, "name": message.partition(":")[0]}
+
+
+def _run_status(session):
+    """The verdict of pytest's exit code, which can be a no without a failed test."""
+    code = getattr(session, "exitstatus", pytest.ExitCode.OK)
+    if session.testsfailed:
+        return "failed"
+    if code == pytest.ExitCode.INTERRUPTED:
+        return "interrupted"
+    fine = (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED)
+    return "finished" if code in fine else "failed"
+
+
 def _detect_xdist_role(config):
     """Classify this process for pytest-xdist coordination.
 
@@ -298,6 +319,7 @@ class M00nReporter:
         self._state_dir = None  # the master's: the folder of all the journals
         self._open_attempt = None  # started here and not completed yet
         self._unnamed_subtest = None  # (attempt, failed subtest) waiting for a name
+        self._collection_errors = {}  # node id -> error, for a run not started yet
         if role == "worker":
             # The master seeded (or failed to seed) our run id via workerinput.
             # Either way a worker never starts its own run - the master owns
@@ -328,6 +350,9 @@ class M00nReporter:
             return
         try:
             self._start_run(total=len(session.items))
+            if self._run_id is not None:
+                for nodeid in self._collection_errors:
+                    self._report_collection_error(nodeid)
         except Exception as exc:
             self._enabled = False
             _warn(f"{_PREFIX} failed to start run: {exc}. Reporter disabled.")
@@ -426,12 +451,14 @@ class M00nReporter:
         # wrapped hookimpl raised - a foreign failure, which propagates
         # untouched. Setup and call reports go to _complete_attempt (status,
         # steps and the failure screenshot, all decided while the page is still
-        # live); the teardown report goes to _collect_teardown_artifacts, the
-        # earliest point at which pytest-playwright has written video/trace.
+        # live); the teardown report goes to _correct_after_teardown and to
+        # _collect_teardown_artifacts, the earliest point at which pytest-playwright has written video/trace.
         result = yield
         try:
             state = getattr(item, "_m00n", None)
             if result.when == "teardown":
+                if state is not None:
+                    self._correct_after_teardown(state, result)
                 self._collect_teardown_artifacts(item)
                 if state is not None:
                     self._note(state, finished=True)
@@ -439,7 +466,7 @@ class M00nReporter:
                     state["completed"] or not state["body_done"]):
                 # Not the test's own report but one of a subtest, which pytest
                 # makes with the same item: in the body, in setup or in teardown.
-                if result.failed and not state["completed"]:
+                if result.failed:
                     subtest = {"name": "", "error": self._error(result)}
                     state["failed_subtests"].append(subtest)
                     self._unnamed_subtest = (state, subtest)
@@ -448,6 +475,18 @@ class M00nReporter:
         except Exception as exc:
             _warn(f"{_PREFIX} failed to record test result: {exc}")
         return result
+
+    def pytest_collectreport(self, report):
+        # A file that does not load. Every worker finds it, the master is told.
+        if self._role == "worker" or not report.failed \
+                or report.nodeid in self._collection_errors:
+            return
+        try:
+            self._collection_errors[report.nodeid] = _collection_error(report)
+            if self._run_id is not None:
+                self._report_collection_error(report.nodeid)
+        except Exception as exc:
+            _warn(f"{_PREFIX} failed to record a collection error: {exc}")
 
     def pytest_runtest_logreport(self, report):
         # A subtest gets its name only after makereport, so it is added here.
@@ -495,6 +534,7 @@ class M00nReporter:
         # Not in sessionfinish, which pytest skips when the start is aborted.
         remove_folder(self._state_dir)
 
+    @pytest.hookimpl(trylast=True)  # after the plugins that set the exit code
     def pytest_sessionfinish(self, session, exitstatus):
         try:
             self._complete_stopped_attempt()
@@ -629,6 +669,7 @@ class M00nReporter:
             "failed_subtests": [],
             "body_done": False,
             "completed": False,
+            "sent": None,  # what test/complete said, to correct it after teardown
         }
         self._started_tests += 1
         self._note(item._m00n)
@@ -689,10 +730,8 @@ class M00nReporter:
         if state is None:
             return
         # The attempt is done on the call report, or on a setup report that
-        # skipped or failed (the test never reached its body). Teardown reports
-        # are routed to _collect_teardown_artifacts instead, so a failure in a
-        # fixture finalizer leaves the test's already-reported status unchanged.
-        # Known v1 limitation.
+        # skipped or failed (the test never reached its body). A failure in a
+        # fixture finalizer comes later, see _correct_after_teardown.
         finishes = report.when == "call" or (
             report.when == "setup" and (report.skipped or report.failed))
         if not finishes:
@@ -729,13 +768,46 @@ class M00nReporter:
         start_event = state.get("start_event")
         if start_event is not None:
             start_event.wait(timeout=30.0)
+        if not state["completed"]:
+            self._reported_tests += 1
         state["completed"] = True
+        state["sent"] = (status, duration, error, steps, len(state["failed_subtests"]))
         self._open_attempt = None
-        self._reported_tests += 1
         resp = self._client.post_json(
             V2 + "/test/complete",
             self._result(state, status, duration, error, steps), timeout=60.0)
         self._trip_breaker(resp)
+
+    def _correct_after_teardown(self, state, report):
+        # The result went out with the body, while the page was still open. The
+        # server keeps the last one it gets for a test.
+        if not self._enabled or state["sent"] is None:
+            return
+        _status, duration, error, steps, subtests = state["sent"]
+        if not report.failed and len(state["failed_subtests"]) == subtests:
+            return
+        teardown = self._error(report)
+        if error and teardown:
+            error = {**error, "stack": f"{error['stack']}\n\nTeardown\n{teardown['stack']}"}
+        state["status"] = "failed"
+        self._post_result(state, "failed", duration, error or teardown, steps)
+
+    def _report_collection_error(self, nodeid):
+        start = {
+            "runId": self._run_id,
+            "testId": str(uuid.uuid4()),
+            "titlePath": title_path_from_nodeid(nodeid) + ["Collection failed"],
+            "filePath": nodeid.partition("::")[0],
+            "retry": 0,
+            "startedAt": now_iso(),
+        }
+        self._started_tests += 1
+        self._reported_tests += 1
+        # One thread sends both, in this order.
+        self._client.fire(V2 + "/test/start", start)
+        self._client.fire(V2 + "/test/complete", self._result(
+            {"start": start, "annotations": {}, "failed_subtests": []},
+            "failed", 0, self._collection_errors[nodeid], []))
 
     @staticmethod
     def _result(attempt, status, duration, error, steps):
@@ -913,7 +985,7 @@ class M00nReporter:
             # xdist the master's sessionfinish fires last (after all workers
             # have reported), so its run/end lands after the final test/complete.
             if self._role != "worker" and self._run_id is not None:
-                status = "failed" if session.testsfailed else "finished"
+                status = _run_status(session)
                 self._client.post_json(V2 + "/run/end", {
                     "runId": self._run_id,
                     "status": status,
