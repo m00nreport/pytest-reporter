@@ -57,8 +57,12 @@ _CHUNK = 64 * 1024
 
 # The longest pause a server can ask for. Its request limit is counted per minute.
 _MAX_PAUSE = 60.0
+# How long a server may only ask to wait before it counts as down. Other runs of
+# the organization can use up a whole minute, and the next one.
+_MAX_SILENCE = 180.0
 # How long the end of a run may wait in all, however many pauses there are.
-_MAX_WAIT = 600.0
+MAX_WAIT = 600.0
+_GAVE_UP = "gave up waiting for the server to take more requests"
 
 # A plain type/subtype token. Anchored with \Z rather than $, which would let a
 # trailing newline through.
@@ -90,22 +94,37 @@ class ServerPause:
 
     def __init__(self):
         self.until = 0.0  # time.monotonic()
-        self._answered = True
-        self._lock = threading.Lock()
+        self._silence = 0.0  # seconds of pauses since the last answer
+        self._releases = 0
+        self._changed = threading.Condition()
 
     def active(self):
         return time.monotonic() < self.until
 
     def wait(self):
-        while self.active():
-            time.sleep(max(0.0, self.until - time.monotonic()))
+        """Waits until a request may go out. False when it no longer has to."""
+        with self._changed:
+            releases = self._releases
+            while self.active() and releases == self._releases:
+                # In slices: on Windows Ctrl-C does not end a wait.
+                self._changed.wait(min(0.5, max(0.0, self.until - time.monotonic())))
+            return releases == self._releases
+
+    def release(self):
+        """Gives up what waits, for a reporter that has stopped or run out of time."""
+        with self._changed:
+            self.until = 0.0
+            self._releases += 1
+            self._changed.notify_all()
 
     def note_answer(self):
-        self._answered = True
+        with self._changed:
+            self._silence = 0.0
 
     def begin(self, status, retry_after):
         """Whether a refused request has to wait and go out again."""
-        if status != 429 and status < 500:
+        # The limit answers 500 or 429. A 503 is a server that is down.
+        if status not in (429, 500):
             return False
         try:
             seconds = min(float(retry_after), _MAX_PAUSE)
@@ -113,27 +132,28 @@ class ServerPause:
             return False
         if not seconds > 0:
             return False
-        with self._lock:
+        with self._changed:
             if self.active():
                 return True
-            # Nothing was answered since the last pause: the server is down, not busy.
-            if not self._answered:
+            if self._silence + seconds > _MAX_SILENCE:
                 return False
-            self._answered = False
+            self._silence += seconds
             self.until = time.monotonic() + seconds
             return True
 
-    def wait_futures(self, futures, budget):
-        """The futures not done after `budget` seconds. They are counted from the
-        end of the last pause, because nothing can arrive during one."""
+    def wait_futures(self, futures, budget, ends_at=None):
+        """The futures not done after `budget` seconds, and then the rest is
+        released. The time is counted from the end of the last pause, because
+        nothing can arrive during one, but no pause moves it past `ends_at`."""
         started = time.monotonic()
+        last = max(started + budget, ends_at or started + MAX_WAIT)
         left = set(futures)
         while left:
-            end = min(max(started, self.until) + budget, started + max(budget, _MAX_WAIT))
-            remaining = end - time.monotonic()
+            remaining = min(max(started, self.until) + budget, last) - time.monotonic()
             if remaining <= 0:
+                self.release()
                 break
-            _, left = _wait_futures(left, timeout=remaining)
+            _, left = _wait_futures(left, timeout=min(remaining, 0.5))
         return left
 
 
@@ -224,6 +244,7 @@ class HttpClient:
         return self._with_retries(path, timeout, backoff_cap=10.0, send=send)
 
     def close(self):
+        self.pause.release()
         self._queue.put(None)
         self._worker.join(timeout=5.0)
 
@@ -281,7 +302,8 @@ class HttpClient:
             if self.pause.active():
                 if not patient:
                     return {"error": "paused", "paused": True}
-                self.pause.wait()
+                if not self.pause.wait():
+                    return {"error": _GAVE_UP, "serviceUnavailable": True}
             conn = None
             try:
                 conn = self._connect(timeout)
