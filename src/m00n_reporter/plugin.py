@@ -16,6 +16,7 @@ import re
 import ssl
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import urlsplit
 
 import pytest
@@ -190,16 +191,19 @@ def _collection_error(report):
     """The exception as the message. The first line of pytest's own text only
     names the file, with a path that differs between machines."""
     text = strip_ansi(report.longreprtext or "")
-    lines = [line for line in text.splitlines() if line.strip()]
-    raised = [line[1:].strip() for line in lines if line.startswith("E ")]
-    message = (raised or lines[:1] or ["Collection failed"])[-1]
-    return {"message": message, "stack": text, "name": message.partition(":")[0]}
+    # "E   ValueError: ..." opens the text of an exception, which may have more
+    # lines. Of several raised from each other the last one is what stopped it.
+    blocks = re.findall(r"(?:^E .*\n?)+", text, re.MULTILINE)
+    raised = re.search(r"^E {3}(\S.*)", blocks[-1], re.MULTILINE) if blocks else None
+    message = raised.group(1) if raised else (text.strip() or "Collection failed").splitlines()[0]
+    name = re.match(r"[\w.]+(?=:|$)", message)
+    return {"message": message, "stack": text, "name": name.group(0) if name else "Error"}
 
 
-def _run_status(session):
+def _run_status(session, crashed=False):
     """The verdict of pytest's exit code, which can be a no without a failed test."""
     code = getattr(session, "exitstatus", pytest.ExitCode.OK)
-    if session.testsfailed:
+    if session.testsfailed or (crashed and code == pytest.ExitCode.OK):
         return "failed"
     if code == pytest.ExitCode.INTERRUPTED:
         return "interrupted"
@@ -320,6 +324,8 @@ class M00nReporter:
         self._open_attempt = None  # started here and not completed yet
         self._unnamed_subtest = None  # (attempt, failed subtest) waiting for a name
         self._collection_errors = {}  # node id -> error, for a run not started yet
+        self._collection_pool = None  # sends them, several at a time
+        self._collection_sent = []
         if role == "worker":
             # The master seeded (or failed to seed) our run id via workerinput.
             # Either way a worker never starts its own run - the master owns
@@ -534,8 +540,19 @@ class M00nReporter:
         # Not in sessionfinish, which pytest skips when the start is aborted.
         remove_folder(self._state_dir)
 
-    @pytest.hookimpl(trylast=True)  # after the plugins that set the exit code
-    def pytest_sessionfinish(self, session, exitstatus):
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_sessionfinish(self, session):
+        # A wrapper comes after the plugins that set the exit code, and also when
+        # pytest's own teardown of the session raises here.
+        try:
+            result = yield
+        except BaseException:
+            self._end_session(session, crashed=True)
+            raise
+        self._end_session(session)
+        return result
+
+    def _end_session(self, session, crashed=False):
         try:
             self._complete_stopped_attempt()
         except Exception as exc:
@@ -550,7 +567,7 @@ class M00nReporter:
                 output["m00n_started"] = self._started_tests
                 output["m00n_reported"] = self._reported_tests
         try:
-            self._finish_run(session)
+            self._finish_run(session, crashed)
         except Exception as exc:
             _warn(f"{_PREFIX} failed to finalize run: {exc}")
 
@@ -803,11 +820,18 @@ class M00nReporter:
         }
         self._started_tests += 1
         self._reported_tests += 1
-        # One thread sends both, in this order.
-        self._client.fire(V2 + "/test/start", start)
-        self._client.fire(V2 + "/test/complete", self._result(
-            {"start": start, "annotations": {}, "failed_subtests": []},
-            "failed", 0, self._collection_errors[nodeid], []))
+        result = self._result({"start": start, "annotations": {}, "failed_subtests": []},
+                              "failed", 0, self._collection_errors[nodeid], [])
+        # One broken import can stop hundreds of files.
+        if self._collection_pool is None:
+            self._collection_pool = ThreadPoolExecutor(8, thread_name_prefix="m00nreport-collect")
+        self._collection_sent.append(
+            self._collection_pool.submit(self._send_collection_error, start, result))
+
+    def _send_collection_error(self, start, result):
+        for path, body in (("/test/start", start), ("/test/complete", result)):
+            if self._enabled:
+                self._trip_breaker(self._client.post_json(V2 + path, body, timeout=60.0))
 
     @staticmethod
     def _result(attempt, status, duration, error, steps):
@@ -826,10 +850,15 @@ class M00nReporter:
         # pytest.exit() and Ctrl-C leave the body without a report, and a failed
         # subtest would go unreported with it.
         state = self._open_attempt
-        if not self._enabled or not state or not state["failed_subtests"]:
+        if not self._enabled or not state:
             return
-        self._post_result(state, "failed", ms_since(state["start"]["startedAt"]),
-                          None, state["collector"].finalize())
+        failed = bool(state["failed_subtests"])
+        reason = "The run was stopped during this test."
+        self._post_result(
+            state, "failed" if failed else "interrupted",
+            ms_since(state["start"]["startedAt"]),
+            None if failed else {"message": reason, "stack": reason, "name": "Interrupted"},
+            state["collector"].finalize())
 
     def _report_crash(self, nodeid, report):
         if not self._enabled or self._run_id is None:
@@ -968,7 +997,7 @@ class M00nReporter:
 
     # ---------------- run/end ----------------
 
-    def _finish_run(self, session):
+    def _finish_run(self, session, crashed=False):
         # client.close() must always run so the worker thread gets its
         # sentinel, even if flush/post_json/wait_all above raises. Attachment
         # uploads are waited on AFTER run/end but BEFORE close - uploads may
@@ -978,6 +1007,9 @@ class M00nReporter:
                 self._batcher.flush()
             except Exception:
                 pass
+            if self._collection_pool is not None:
+                wait(self._collection_sent, timeout=60.0)
+                self._collection_pool.shutdown(wait=False, cancel_futures=True)
             self._client.flush_fires(timeout=10.0)
             # Workers drain their own test/complete + steps + attachments here
             # but never send run/end: the master owns the run lifecycle and
@@ -985,7 +1017,7 @@ class M00nReporter:
             # xdist the master's sessionfinish fires last (after all workers
             # have reported), so its run/end lands after the final test/complete.
             if self._role != "worker" and self._run_id is not None:
-                status = _run_status(session)
+                status = _run_status(session, crashed)
                 self._client.post_json(V2 + "/run/end", {
                     "runId": self._run_id,
                     "status": status,

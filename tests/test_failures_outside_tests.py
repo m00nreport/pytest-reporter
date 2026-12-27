@@ -136,6 +136,38 @@ def test_a_file_that_does_not_load_is_a_failed_result(
     assert f"Tests:     {count}/{count} reported" in "\n".join(result.outlines)
 
 
+def test_every_broken_file_arrives_before_the_end(pytester, monkeypatch, mock_ingest):
+    # One broken import can take the whole suite with it, and the server is far away.
+    _, rec = mock_ingest
+    rec.delay = lambda entry: 0.4 if "/test/" in entry["path"] else 0
+    files = {f"test_broken_{i}": "import no_such_module_at_all\n" for i in range(40)}
+    _run(pytester, monkeypatch, mock_ingest, files)
+
+    assert len(_final(rec)) == 40
+    assert rec.requests[-1]["path"].endswith("/run/end")
+
+
+def test_the_headline_is_the_exception_and_not_its_last_line(
+    pytester, monkeypatch, mock_ingest
+):
+    _, rec = _run(pytester, monkeypatch, mock_ingest, {"test_settings": """
+try:
+    int("x")
+except ValueError as exc:
+    raise RuntimeError("1 validation error\\nport\\n  For more visit https://docs.test/e") from exc
+"""})
+
+    error = _final(rec)[0]["error"]
+    assert error["message"] == "RuntimeError: 1 validation error"
+    assert error["name"] == "RuntimeError"
+
+
+def test_a_syntax_error_has_its_own_headline(pytester, monkeypatch, mock_ingest):
+    _, rec = _run(pytester, monkeypatch, mock_ingest, {"test_typo": "def broken(:\n    pass\n"})
+
+    assert _final(rec)[0]["error"]["message"].startswith("SyntaxError: ")
+
+
 def test_a_skipped_file_is_no_failure(pytester, monkeypatch, mock_ingest):
     _, rec = _run(pytester, monkeypatch, mock_ingest, {
         "test_off": "import pytest\npytest.skip('off', allow_module_level=True)\n",
@@ -172,6 +204,28 @@ def test_a_stopped_run_is_interrupted(pytester, monkeypatch, mock_ingest, how):
     _, rec = _run(pytester, monkeypatch, mock_ingest, {"test_stop": STOPPED % how})
 
     assert _bodies(rec, "run/end")[0]["status"] == "interrupted"
+    stopped = _bodies(rec, "test/complete")[-1]
+    assert (stopped["titlePath"][-1], stopped["status"]) == ("test_stops", "interrupted")
+    assert "stopped" in stopped["error"]["message"]
+
+
+def test_the_run_ends_when_the_session_teardown_breaks_too(
+    pytester, monkeypatch, mock_ingest
+):
+    # pytest tears the session down in its own sessionfinish, which raises then.
+    _, rec = _run(pytester, monkeypatch, mock_ingest, {"test_stop": """
+import pytest
+
+@pytest.fixture(scope="session")
+def server():
+    yield
+    raise RuntimeError("the port is gone")
+
+def test_stops(server):
+    raise KeyboardInterrupt
+"""})
+
+    assert len(_bodies(rec, "run/end")) == 1
 
 
 def test_a_stopped_run_with_a_failure_is_failed(pytester, monkeypatch, mock_ingest):
