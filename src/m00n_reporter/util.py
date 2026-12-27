@@ -18,6 +18,15 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def ms_since(iso):
+    """Milliseconds from a now_iso() value until now; 0 for anything else."""
+    try:
+        then = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return max(0, int((datetime.now(timezone.utc) - then).total_seconds() * 1000))
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
 def parse_tags(value):
     # Parity with JS parseTags: list -> trimmed non-empty strings;
     # string -> comma-split trimmed non-empty; anything else -> [].

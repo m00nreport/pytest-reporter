@@ -4,6 +4,7 @@ pytest_plugins = ["pytester"]
 import json
 import re
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -15,6 +16,7 @@ class Recorder:
         self.requests = []
         self._fail = {}  # path -> [remaining, status]
         self.issued_run_ids = []
+        self.delay = lambda entry: 0  # seconds to hold the answer back
 
     def fail_first(self, path, n, status=500, body=None):
         self._fail[path] = [n, status, body]
@@ -48,6 +50,7 @@ def _make_handler(recorder):
                 "json": None,
                 "fields": None,
                 "files": [],
+                "at": time.monotonic(),
             }
             ctype = self.headers.get("Content-Type", "")
             if ctype.startswith("application/json"):
@@ -55,6 +58,7 @@ def _make_handler(recorder):
             elif ctype.startswith("multipart/form-data"):
                 entry["fields"], entry["files"] = _parse_multipart(ctype, raw)
             recorder.requests.append(entry)
+            time.sleep(recorder.delay(entry))
 
             status, body = recorder.should_fail(self.path)
             if status:

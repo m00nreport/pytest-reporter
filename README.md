@@ -173,9 +173,15 @@ pytest --reruns 2
 
 The summary counts attempts, so one test that passed on its third try reads as `Tests: 3/3 reported`.
 
+## Subtests
+
+A test with subtests (the `subtests` fixture of pytest 9 or of `pytest-subtests`, or `unittest`'s `subTest`) is one result. When any subtest fails, the test is failed, and its error lists every failed subtest.
+
 ## Parallel Runs
 
 Under `pytest-xdist` the whole run is a single launch, with no configuration: the controller starts it, every worker reports its own slice into it, and the controller closes it. Only the controller prints the run id and the summary, so `-n 8` does not print eight of them.
+
+A test that kills its worker is reported as failed by the controller, with the message xdist prints. Its steps and attachments may be missing, because they were lost with the worker.
 
 ```bash
 pytest -n auto
