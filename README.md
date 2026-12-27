@@ -30,7 +30,7 @@ The package registers itself through the standard `pytest11` entry point, so pyt
 
 ### 1. Get your API key
 
-In M00N Report, open **Project Settings -> API Keys** and copy the key. It starts with `m00n_` followed by 48 hex characters, and it identifies both the organization and the project.
+In M00N Report, open **Settings -> Projects** and press **Make a key** in the line of your project. It starts with `m00n_` followed by 48 hex characters, and it identifies both the organization and the project.
 
 Keep it out of the repository. In CI it belongs in a secret; locally, in an environment variable.
 
@@ -198,7 +198,7 @@ pytest -n auto
 
 ## CI Auto-Detection
 
-Running in GitHub Actions, GitLab CI, Jenkins, Bitbucket Pipelines, Azure DevOps, CircleCI or Travis CI needs no configuration: branch, commit, pipeline, build number, build URL and who triggered it are detected and attached to the run. Anything you set through `--m00n-attributes` or `M00N_ATTRIBUTE_<NAME>` overrides a detected value.
+Running in GitHub Actions, GitLab CI, Jenkins, Bitbucket Pipelines, Azure DevOps, CircleCI or Travis CI needs no configuration: branch, commit, pipeline, build number, build URL and who triggered it are detected and attached to the run. Anything you set through `--m00n-attributes` or `M00N_ATTRIBUTE_<NAME>` overrides a detected value. A pull request is filed under its own branch, not under the merge ref the CI builds.
 
 ```yaml
 # .github/workflows/tests.yml
@@ -238,6 +238,9 @@ Warnings go to stderr, prefixed `[m00nreport]`. The run id line, the summary and
 | `Server unavailable (<url>). Reporter disabled - tests will continue without reporting.` | Nothing answered at that URL. Check for a typo, an `/api` suffix, or a host reachable only over VPN. |
 | `Unauthorized. Reporter disabled.` | The key was rejected: unknown, revoked, or belonging to an inactive organization. The wording is the server's own, so another rejection reads differently, but `Reporter disabled.` always means a permanent error - attempted once, never retried. |
 | `HTTP 503. Reporter disabled for this run.` | The server answered its health check but could not start the run, after three attempts. Most often a deploy in progress. |
+| `The server takes no more requests this minute. Waiting to send the rest of the results.` | Your organization sent more requests in a minute than the server takes. The results wait and are sent afterwards, so the run ends later: up to a minute, or several when the backlog is large. |
+| `<n> result(s) did not reach the server.` | Reporting stopped before they could be sent, or the server took none for ten minutes. |
+| `The launch could not be closed: <reason>` | The server did not answer at the very end. The launch shows as running; press **Stop** on its page. |
 | `Multiple service failures detected. Disabling reporter for remaining tests.` | Five consecutive service failures tripped the breaker. The run is reported up to that point and no further. |
 | No `[m00nreport]` line and no run in the app | Neither the URL nor the key resolved, so the plugin stayed silently inactive. This is the expected state on a developer machine with nothing configured. In CI it is most often a forked pull request: GitHub does not expose secrets to them, so `secrets.M00N_API_KEY` is an empty string. |
 | A run appears, but with no steps from Playwright | `pytest-playwright` is not installed, so the layer stayed off. Install the `[playwright]` extra. |

@@ -1,5 +1,5 @@
-"""Each xdist worker notes the attempt it is on, so that the master can still
-report it when the worker dies."""
+"""Each xdist worker notes the attempt it is on and the results it could not send
+yet, so that the master can still report them when the worker dies."""
 import hashlib
 import json
 import os
@@ -19,11 +19,23 @@ def remove_folder(folder):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def unsent_results(folder):
+    """What the workers could not send, each worker's in the order it came."""
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.startswith("unsent-")) if folder else []
+    except OSError:
+        return []
+    bodies = [_load(os.path.join(folder, name)) for name in names]
+    return [body for body in bodies if isinstance(body, dict)]
+
+
 class Journal:
     """The notes of one worker. Without a folder it can use, it keeps nothing."""
 
     def __init__(self, folder=None, worker_id=None):
         self._folder = folder
+        self._worker_id = worker_id
+        self._kept = 0
         self._path = os.path.join(folder, f"{worker_id}.json") if folder else None
 
     def write(self, note):
@@ -33,6 +45,22 @@ class Journal:
         """The last note, or {} when there is none."""
         note = _load(self._path)
         return note if isinstance(note, dict) else {}
+
+    def keep_unsent(self, body):
+        """Keeps a result until it is sent. Returns what forget_unsent() takes."""
+        if not self._folder:
+            return None
+        self._kept += 1
+        path = os.path.join(self._folder, f"unsent-{self._worker_id}-{self._kept:07d}.json")
+        _save(path, body)
+        return path
+
+    def forget_unsent(self, path):
+        try:
+            if path:
+                os.remove(path)
+        except OSError:
+            pass
 
     def mark_crashed(self, nodeid, next_retry):
         """Shared by all workers: any of them may be given the test again."""

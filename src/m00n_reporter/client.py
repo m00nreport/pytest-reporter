@@ -4,6 +4,8 @@ Parity constants come from the JS Playwright reporter (index.mjs):
 - retries: 3 attempts, backoff min(1.0 * 2**(attempt-1), 5.0)s; stream cap 10.0s
 - timeouts: JSON 60s default, multipart 90s, stream 300s
 - permanent error codes are never retried
+- a refusal with Retry-After is no failed attempt: every request waits for the
+  end of the pause and goes out again
 
 fire() posts on a background worker that retries transient failures, and returns
 a threading.Event set once that item is finished (success or retries exhausted).
@@ -24,6 +26,7 @@ import ssl
 import threading
 import time
 import uuid
+from concurrent.futures import wait as _wait_futures
 from urllib.parse import urlsplit
 
 # Errors no retry can fix, read off services/ingest rather than copied from a
@@ -52,6 +55,15 @@ PERMANENT_CODES = frozenset({
 _PREFIX = "[m00nreport]"
 _CHUNK = 64 * 1024
 
+# The longest pause a server can ask for. Its request limit is counted per minute.
+_MAX_PAUSE = 60.0
+# How long a server may only ask to wait before it counts as down. Other runs of
+# the organization can use up a whole minute, and the next one.
+_MAX_SILENCE = 180.0
+# How long the end of a run may wait in all, however many pauses there are.
+MAX_WAIT = 600.0
+_GAVE_UP = "gave up waiting for the server to take more requests"
+
 # A plain type/subtype token. Anchored with \Z rather than $, which would let a
 # trailing newline through.
 _CONTENT_TYPE_TOKEN = re.compile(r"[\w.+-]+/[\w.+-]+\Z", re.ASCII)
@@ -77,6 +89,74 @@ def _safe_content_type(value):
     return text if _CONTENT_TYPE_TOKEN.match(text) else "application/octet-stream"
 
 
+class ServerPause:
+    """The pause a server asks for with Retry-After, shared by every request."""
+
+    def __init__(self):
+        self.until = 0.0  # time.monotonic()
+        self._silence = 0.0  # seconds of pauses since the last answer
+        self._releases = 0
+        self._changed = threading.Condition()
+
+    def active(self):
+        return time.monotonic() < self.until
+
+    def wait(self):
+        """Waits until a request may go out. False when it no longer has to."""
+        with self._changed:
+            releases = self._releases
+            while self.active() and releases == self._releases:
+                # In slices: on Windows Ctrl-C does not end a wait.
+                self._changed.wait(min(0.5, max(0.0, self.until - time.monotonic())))
+            return releases == self._releases
+
+    def release(self):
+        """Gives up what waits, for a reporter that has stopped or run out of time."""
+        with self._changed:
+            self.until = 0.0
+            self._releases += 1
+            self._changed.notify_all()
+
+    def note_answer(self):
+        with self._changed:
+            self._silence = 0.0
+
+    def begin(self, status, retry_after):
+        """Whether a refused request has to wait and go out again."""
+        # The limit answers 500 or 429. A 503 is a server that is down.
+        if status not in (429, 500):
+            return False
+        try:
+            seconds = min(float(retry_after), _MAX_PAUSE)
+        except (TypeError, ValueError):
+            return False
+        if not seconds > 0:
+            return False
+        with self._changed:
+            if self.active():
+                return True
+            if self._silence + seconds > _MAX_SILENCE:
+                return False
+            self._silence += seconds
+            self.until = time.monotonic() + seconds
+            return True
+
+    def wait_futures(self, futures, budget, ends_at=None):
+        """The futures not done after `budget` seconds, and then the rest is
+        released. The time is counted from the end of the last pause, because
+        nothing can arrive during one, but no pause moves it past `ends_at`."""
+        started = time.monotonic()
+        last = max(started + budget, ends_at or started + MAX_WAIT)
+        left = set(futures)
+        while left:
+            remaining = min(max(started, self.until) + budget, last) - time.monotonic()
+            if remaining <= 0:
+                self.release()
+                break
+            _, left = _wait_futures(left, timeout=min(remaining, 0.5))
+        return left
+
+
 class HttpClient:
     def __init__(self, server_url, api_key, debug=False, max_retries=3):
         parts = urlsplit(server_url.rstrip("/"))
@@ -87,6 +167,7 @@ class HttpClient:
         self._api_key = api_key
         self._debug = debug
         self._max_retries = max_retries
+        self.pause = ServerPause()
         self._queue = queue.Queue()
         self._worker = threading.Thread(target=self._drain, daemon=True,
                                         name="m00nreport-fire")
@@ -94,7 +175,9 @@ class HttpClient:
 
     # ---------------- public API ----------------
 
-    def post_json(self, path, body, timeout=60.0):
+    def post_json(self, path, body, timeout=60.0, patient=True):
+        """With `patient` off a pause is not waited for: the answer is then
+        {"error": "paused", "paused": True} and the caller sends it later."""
         try:
             data = json.dumps(body).encode()
         except (TypeError, ValueError) as exc:
@@ -103,7 +186,7 @@ class HttpClient:
             # own object graph, which this reporter never does.
             return {"error": "could not serialize request body: %s" % exc}
         headers = {"Content-Type": "application/json", "X-API-Key": self._api_key}
-        return self._with_retries(path, timeout, backoff_cap=5.0,
+        return self._with_retries(path, timeout, backoff_cap=5.0, patient=patient,
                                   send=lambda conn: self._send(conn, path, data, headers))
 
     def fire(self, path, body):
@@ -112,7 +195,9 @@ class HttpClient:
         worker has finished this item (success or retries exhausted), so a caller
         that needs ordering relative to a later synchronous call - test/start
         before test/complete for the same testId - can wait on it instead of
-        racing the background thread."""
+        racing the background thread.
+
+        Dropped during a pause: test/complete says all of it again."""
         event = threading.Event()
         self._queue.put((path, body, event))
         return event
@@ -159,6 +244,7 @@ class HttpClient:
         return self._with_retries(path, timeout, backoff_cap=10.0, send=send)
 
     def close(self):
+        self.pause.release()
         self._queue.put(None)
         self._worker.join(timeout=5.0)
 
@@ -172,7 +258,7 @@ class HttpClient:
                 return
             path, body, event = item
             try:
-                self.post_json(path, body)
+                self.post_json(path, body, patient=False)
             except Exception:
                 pass  # never let the worker die
             finally:
@@ -209,9 +295,15 @@ class HttpClient:
                    "X-API-Key": self._api_key}
         return (pre.getvalue(), tail), headers
 
-    def _with_retries(self, path, timeout, backoff_cap, send):
+    def _with_retries(self, path, timeout, backoff_cap, send, patient=True):
         last_error = "unknown"
-        for attempt in range(1, self._max_retries + 1):
+        attempt = 1
+        while attempt <= self._max_retries:
+            if self.pause.active():
+                if not patient:
+                    return {"error": "paused", "paused": True}
+                if not self.pause.wait():
+                    return {"error": _GAVE_UP, "serviceUnavailable": True}
             conn = None
             try:
                 conn = self._connect(timeout)
@@ -227,13 +319,19 @@ class HttpClient:
                     # here does resp.get(...).
                     parsed = {"error": "unexpected response shape"}
                 if 200 <= resp.status < 300:
+                    self.pause.note_answer()
                     return parsed
                 code = parsed.get("code")
                 if code in PERMANENT_CODES:
                     parsed.setdefault("error", "permanent error")
                     parsed["permanent"] = True
                     return parsed
-                if resp.status < 500:
+                if self.pause.begin(resp.status, resp.getheader("Retry-After")):
+                    if self._debug:
+                        print(f"{_PREFIX} {path} refused: the server takes no "
+                              f"more requests for {self.pause.until - time.monotonic():.0f}s")
+                    continue
+                if resp.status < 500 and resp.status != 429:
                     parsed.setdefault("error", f"HTTP {resp.status}")
                     return parsed  # non-5xx without permanent code: no retry
                 last_error = f"HTTP {resp.status}"
@@ -248,6 +346,7 @@ class HttpClient:
                     print(f"{_PREFIX} {path} attempt {attempt} failed: "
                           f"{last_error}, retrying in {delay}s")
                 time.sleep(delay)
+            attempt += 1
         if self._debug:
             print(f"{_PREFIX} {path} giving up after {self._max_retries} "
                   f"attempts: {last_error}")

@@ -15,7 +15,6 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import wait as _wait_futures
 
 V2 = "/api/ingest/v2"
 _PREFIX = "[m00nreport]"
@@ -91,7 +90,7 @@ class AttachmentPool:
         self._schedule(self._do_multipart, run_id, test_id, resolved_name,
                        resolved_type, data)
 
-    def wait_all(self, timeout=END_UPLOAD_WAIT_TIMEOUT):
+    def wait_all(self, timeout=END_UPLOAD_WAIT_TIMEOUT, ends_at=None):
         with self._lock:
             pending = list(self._futures)
         if not pending:
@@ -100,13 +99,14 @@ class AttachmentPool:
             # scheduled with nobody left to wait for it.
             self._executor.shutdown(wait=False)
             return True
-        done, not_done = _wait_futures(pending, timeout=timeout)
+        not_done = self._client.pause.wait_futures(pending, timeout, ends_at)
         with self._lock:
-            self._futures = [f for f in self._futures if f not in done]
+            self._futures = [f for f in self._futures if f in not_done]
         # Shut the pool down now, so an attach() that arrives afterward (a late
         # fixture teardown, say) is a silent no-op via _schedule's RuntimeError
-        # guard rather than work nobody will wait for.
-        self._executor.shutdown(wait=False)
+        # guard rather than work nobody will wait for. The queue goes with it:
+        # Python would work it off before the process may exit.
+        self._executor.shutdown(wait=False, cancel_futures=True)
         return not not_done
 
     # ---------------- internals ----------------

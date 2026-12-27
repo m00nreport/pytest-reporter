@@ -14,7 +14,8 @@ def detect_ci_attributes(env):
         _put(attrs, "pipeline", env.get("GITHUB_WORKFLOW"))
         _put(attrs, "build_number", env.get("GITHUB_RUN_NUMBER"))
         _put(attrs, "commit", env.get("GITHUB_SHA"))
-        branch = env.get("GITHUB_REF_NAME")
+        # A pull request is built from "12/merge"; its own branch is the head.
+        branch = env.get("GITHUB_HEAD_REF") or env.get("GITHUB_REF_NAME")
         if not branch and env.get("GITHUB_REF"):
             branch = env["GITHUB_REF"].replace("refs/heads/", "")
         _put(attrs, "branch", branch)
@@ -37,7 +38,9 @@ def detect_ci_attributes(env):
         _put(attrs, "build_number", env.get("BUILD_NUMBER"))
         _put(attrs, "build_url", env.get("BUILD_URL"))
         _put(attrs, "commit", env.get("GIT_COMMIT"))
-        _put(attrs, "branch", env.get("BRANCH_NAME") or env.get("GIT_BRANCH"))
+        # BRANCH_NAME of a pull request is "PR-12".
+        _put(attrs, "branch", env.get("CHANGE_BRANCH") or env.get("BRANCH_NAME")
+             or env.get("GIT_BRANCH"))
     elif env.get("BITBUCKET_PIPELINE_UUID"):
         _put(attrs, "build_number", env.get("BITBUCKET_BUILD_NUMBER"))
         _put(attrs, "commit", env.get("BITBUCKET_COMMIT"))
@@ -50,7 +53,7 @@ def detect_ci_attributes(env):
         _put(attrs, "pipeline", env.get("BUILD_DEFINITIONNAME"))
         _put(attrs, "build_number", env.get("BUILD_BUILDNUMBER"))
         _put(attrs, "commit", env.get("BUILD_SOURCEVERSION"))
-        branch = env.get("BUILD_SOURCEBRANCH")
+        branch = env.get("SYSTEM_PULLREQUEST_SOURCEBRANCH") or env.get("BUILD_SOURCEBRANCH")
         _put(attrs, "branch", branch.replace("refs/heads/", "") if branch else None)
         _put(attrs, "trigger", env.get("BUILD_REASON"))
         if env.get("SYSTEM_TEAMFOUNDATIONSERVERURI") and env.get("SYSTEM_TEAMPROJECT") and env.get("BUILD_BUILDID"):
@@ -68,6 +71,7 @@ def detect_ci_attributes(env):
         _put(attrs, "build_number", env.get("TRAVIS_BUILD_NUMBER"))
         _put(attrs, "build_url", env.get("TRAVIS_BUILD_WEB_URL"))
         _put(attrs, "commit", env.get("TRAVIS_COMMIT"))
-        _put(attrs, "branch", env.get("TRAVIS_BRANCH"))
+        # TRAVIS_BRANCH of a pull request is the branch it goes into.
+        _put(attrs, "branch", env.get("TRAVIS_PULL_REQUEST_BRANCH") or env.get("TRAVIS_BRANCH"))
         _put(attrs, "trigger", env.get("TRAVIS_EVENT_TYPE"))
     return attrs
